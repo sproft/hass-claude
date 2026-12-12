@@ -74,6 +74,13 @@ configuration:
       replaced with a logged warning and restored when this is turned off. Off
       by default. Leave Enforce Privileged-action Guard on while this is
       enabled; it is the only boundary left once the prompts are gone.
+  remote_control:
+    name: Remote Control Server
+    description: >-
+      Start 'claude remote-control' in a background tmux session every time the app
+      starts, so you can open and run several chats from the Claude mobile app or
+      claude.ai/code without touching the terminal. Needs a Claude subscription
+      sign-in; until you are signed in it retries every 30 seconds.
 
 network:
   7681/tcp: Web Terminal (ttyd)
