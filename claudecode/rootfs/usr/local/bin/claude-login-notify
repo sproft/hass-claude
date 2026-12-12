@@ -1,0 +1,218 @@
+#!/usr/bin/env python3
+"""Sign in to Claude from a phone, with the link and the code sent as push notifications.
+
+Typing a sign-in link out of a terminal and pasting the code back in is slow
+and often impossible on a phone (the Home Assistant app's web view will not
+let you select the text). This helper does the same sign-in, but:
+
+  1. it starts `claude auth login --claudeai` in a pseudo-terminal,
+  2. sends the sign-in URL to a Home Assistant mobile_app notify service as a
+     tappable notification,
+  3. sends a second notification with a text box ("Enter code"), and
+  4. types whatever you submit in that box into the login prompt.
+
+The submitted text arrives as a `mobile_app_notification_action` event. This
+script subscribes to Home Assistant's websocket, using the app's own
+Supervisor token, only while a sign-in is running, and acts only on the
+CLAUDE_LOGIN_CODE action. The code is never logged or stored.
+
+Usage:
+  claude-login-notify [--notify SERVICE] [--if-signed-out] [--timeout SECONDS]
+                      [--config-dir DIR]
+
+  --notify        notify service name without the `notify.` prefix, for example
+                  mobile_app_my_phone. Defaults to the `login_notify_service`
+                  app option.
+  --if-signed-out exit quietly, doing nothing, if Claude is already signed in
+                  (used by the boot script).
+  --config-dir    sign in to a separate Claude config folder instead of the
+                  real one (for testing).
+"""
+import argparse
+import asyncio
+import fcntl
+import json
+import os
+import pty
+import re
+import struct
+import subprocess
+import sys
+import termios
+import urllib.request
+
+import websockets  # a declared dependency of hass-mcp, which this image installs
+
+ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07]*\x07|\r")
+URL = re.compile(r"https://[^\s\"'<>]+")
+SERVICE = re.compile(r"^[a-z0-9_]+$")
+ACTION = "CLAUDE_LOGIN_CODE"
+API = "http://supervisor/core/api"
+WS = "ws://supervisor/core/websocket"
+TOKEN = os.environ.get("SUPERVISOR_TOKEN", "")
+
+
+def ha_post(path, body):
+    req = urllib.request.Request(
+        f"{API}/{path}",
+        data=json.dumps(body).encode(),
+        headers={"Authorization": f"Bearer {TOKEN}", "Content-Type": "application/json"},
+    )
+    urllib.request.urlopen(req, timeout=15).read()
+
+
+def notify(service, title, message, data=None):
+    ha_post(f"services/notify/{service}",
+            {"title": title, "message": message, "data": data or {}})
+
+
+def clear(service, tag):
+    ha_post(f"services/notify/{service}",
+            {"message": "clear_notification", "data": {"tag": tag}})
+
+
+def signed_in(env):
+    out = subprocess.run(["claude", "auth", "status"], env=env,
+                         capture_output=True, text=True).stdout
+    try:
+        return bool(json.loads(out).get("loggedIn"))
+    except ValueError:
+        return False
+
+
+def default_service():
+    try:
+        with open("/data/options.json", encoding="utf-8") as f:
+            return (json.load(f).get("login_notify_service") or "").strip()
+    except (OSError, ValueError):
+        return ""
+
+
+async def main():
+    ap = argparse.ArgumentParser(description="Sign in to Claude through phone notifications")
+    ap.add_argument("--notify")
+    ap.add_argument("--if-signed-out", action="store_true")
+    ap.add_argument("--timeout", type=int, default=600)
+    ap.add_argument("--config-dir")
+    a = ap.parse_args()
+
+    service = (a.notify or default_service()).strip()
+    if service.startswith("notify."):
+        service = service[len("notify."):]
+    if not service:
+        print("No notify service: pass --notify or set the login_notify_service option.",
+              file=sys.stderr)
+        return 2
+    if not SERVICE.match(service):
+        print(f"Invalid notify service name: {service!r}", file=sys.stderr)
+        return 2
+    if not TOKEN:
+        print("SUPERVISOR_TOKEN is not set; this must run inside the app.", file=sys.stderr)
+        return 2
+
+    env = os.environ.copy()
+    if a.config_dir:
+        os.makedirs(a.config_dir, exist_ok=True)
+        env["CLAUDE_CONFIG_DIR"] = a.config_dir
+    env["BROWSER"] = "true"  # never try to open a browser inside the container
+
+    if a.if_signed_out and signed_in(env):
+        return 0
+
+    master, slave = pty.openpty()
+    # A very wide terminal keeps the sign-in URL on one line.
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 50, 2000, 0, 0))
+    proc = subprocess.Popen(
+        ["claude", "auth", "login", "--claudeai"],
+        stdin=slave, stdout=slave, stderr=slave, env=env, close_fds=True,
+    )
+    os.close(slave)
+
+    loop = asyncio.get_running_loop()
+    buf = ""
+    sent = False
+    done = asyncio.Event()
+
+    def on_output():
+        nonlocal buf, sent
+        try:
+            chunk = os.read(master, 65536)
+        except OSError:
+            chunk = b""
+        if not chunk:
+            loop.remove_reader(master)
+            return
+        buf += ANSI.sub("", chunk.decode(errors="replace"))
+        if sent:
+            buf = buf[-4096:]
+            return
+        m = URL.search(buf)
+        # only act once the URL is followed by whitespace, so it is complete
+        if m and re.search(re.escape(m.group(0)) + r"\s", buf):
+            sent = True
+            buf = ""
+            notify(service, "Sign in to Claude",
+                   "Tap to open the sign-in page. Approve, then copy the code it shows.",
+                   {"url": m.group(0), "tag": "claude_login_link"})
+            notify(service, "Enter your Claude code",
+                   "After approving, long-press this, paste the code, tap Submit.",
+                   {"tag": "claude_login_code",
+                    "push": {"interruption-level": "time-sensitive"},
+                    "actions": [{"action": ACTION, "title": "Enter code",
+                                 "behavior": "textInput",
+                                 "textInputButtonTitle": "Submit",
+                                 "textInputPlaceholder": "Paste code here"}]})
+            print("Sent the sign-in link and code box to your phone.", flush=True)
+
+    loop.add_reader(master, on_output)
+
+    async def listen():
+        async with websockets.connect(WS) as ws:
+            await ws.recv()  # auth_required
+            await ws.send(json.dumps({"type": "auth", "access_token": TOKEN}))
+            if json.loads(await ws.recv()).get("type") != "auth_ok":
+                raise RuntimeError("Home Assistant websocket auth failed")
+            await ws.send(json.dumps({"id": 1, "type": "subscribe_events",
+                                      "event_type": "mobile_app_notification_action"}))
+            async for raw in ws:
+                data = json.loads(raw).get("event", {}).get("data", {})
+                if data.get("action") != ACTION:
+                    continue
+                code = (data.get("reply_text") or "").strip()
+                if not code or proc.poll() is not None:
+                    continue
+                print(f"Received a code ({len(code)} characters); entering it.", flush=True)
+                os.write(master, code.encode())
+                await asyncio.sleep(0.3)
+                os.write(master, b"\r")
+
+    async def wait_exit():
+        while proc.poll() is None:
+            await asyncio.sleep(0.5)
+        done.set()
+
+    tasks = [asyncio.create_task(listen()), asyncio.create_task(wait_exit())]
+    try:
+        await asyncio.wait_for(done.wait(), timeout=a.timeout)
+    except asyncio.TimeoutError:
+        proc.kill()
+        print("Timed out waiting for the sign-in.", flush=True)
+    finally:
+        for t in tasks:
+            t.cancel()
+        loop.remove_reader(master)
+
+    ok = proc.returncode == 0 and signed_in(env)
+    try:
+        for tag in ("claude_login_code", "claude_login_link"):
+            clear(service, tag)
+        notify(service, "Claude sign-in " + ("worked" if ok else "failed"),
+               "You are signed in." if ok else "Run claude-login-notify in the terminal to try again.",
+               {"tag": "claude_login_result"})
+    except Exception as exc:  # notification problems must not hide the real result
+        print(f"Could not send the result notification: {exc}", file=sys.stderr)
+    print("Signed in." if ok else "Sign-in failed.", flush=True)
+    return 0 if ok else 1
+
+
+sys.exit(asyncio.run(main()))

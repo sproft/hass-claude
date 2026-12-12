@@ -86,6 +86,15 @@ configuration:
       móvel do Claude ou claude.ai/code sem tocar no terminal. Requer login com uma
       assinatura do Claude; enquanto você não estiver conectado, ele tenta de novo
       a cada 30 segundos.
+  login_notify_service:
+    name: Serviço de Notificação de Login
+    description: >-
+      Nome de um serviço notify do app móvel do Home Assistant, sem o prefixo
+      'notify.' (por exemplo mobile_app_meu_telefone). Se o Claude estiver
+      desconectado quando o app iniciar, o link de login é enviado a esse telefone
+      como notificação, seguido de outra notificação com uma caixa para colar o
+      código. Deixe vazio para desativar. Você também pode executar 'claude-login-
+      notify' no terminal.
 
 network:
   7681/tcp: Terminal Web (ttyd)
