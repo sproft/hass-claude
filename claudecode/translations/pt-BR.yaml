@@ -89,12 +89,13 @@ configuration:
   login_notify_service:
     name: Serviço de Notificação de Login
     description: >-
-      Nome de um serviço notify do app móvel do Home Assistant, sem o prefixo
-      'notify.' (por exemplo mobile_app_meu_telefone). Se o Claude estiver
-      desconectado quando o app iniciar, o link de login é enviado a esse telefone
-      como notificação, seguido de outra notificação com uma caixa para colar o
-      código. Deixe vazio para desativar. Você também pode executar 'claude-login-
-      notify' no terminal.
+      Nome de um ou mais serviços notify do app móvel do Home Assistant, sem o
+      prefixo 'notify.' e separados por vírgulas (por exemplo
+      mobile_app_meu_telefone,mobile_app_meu_tablet). Se o Claude estiver
+      desconectado quando o app iniciar, o link de login é enviado a esses
+      dispositivos como notificação, seguido de outra notificação com uma caixa
+      para colar o código. Execute 'claude-login-notify --list' no terminal para
+      ver os nomes exatos. Deixe vazio para desativar.
 
 network:
   7681/tcp: Terminal Web (ttyd)

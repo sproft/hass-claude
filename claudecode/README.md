@@ -185,7 +185,7 @@ Change these on the app's **Configuration** tab.
 | `session_persistence` | `false` | Keep your session alive across browser refreshes and disconnects |
 | `auto_continue` | `false` | Jump straight back into your last conversation on start. Needs `session_persistence: true` |
 | `remote_control` | `false` | Run `claude remote-control` in the background on every start, so you can start and use several chats from the Claude mobile app or claude.ai/code. See below |
-| `login_notify_service` | _(empty)_ | A mobile app notify service, such as `mobile_app_my_phone`. If Claude is signed out on start, the sign-in link and a code box arrive as notifications on that phone. See below |
+| `login_notify_service` | _(empty)_ | One or more mobile app notify services, separated by commas, such as `mobile_app_my_phone`. If Claude is signed out on start, the sign-in link and a code box arrive as notifications on those devices. See below |
 | `terminal_theme` | `dark` | Terminal colours, `dark` or `light` |
 | `terminal_font_size` | `14` | Terminal font size in pixels, 10 to 24 |
 | `auto_update_claude` | `false` | Download the newest Claude Code release in the background on every start |
@@ -221,7 +221,7 @@ You must be signed in with a Claude subscription. Until you are, the command exi
 
 ### Signing in from your phone
 
-Copying the sign-in link out of the terminal is awkward on a phone, and the Home Assistant app's web view often will not let you select it. Set `login_notify_service` to your phone's notify service (find it under Developer tools > Actions, searching for `notify.mobile_app`, and leave off the `notify.`). Then, whenever Claude is signed out as the app starts:
+Copying the sign-in link out of the terminal is awkward on a phone, and the Home Assistant app's web view often will not let you select it. Set `login_notify_service` to your phone's notify service without the `notify.` prefix, for example `mobile_app_my_phone`. To see the exact names, open the terminal and run `claude-login-notify --list`. To notify several devices, separate the names with commas (`mobile_app_my_phone,mobile_app_my_tablet`); each gets the notifications, and a code submitted from any of them is used. Then, whenever Claude is signed out as the app starts:
 
 1. A notification titled **Sign in to Claude** arrives. Tap it to open the sign-in page in your phone's browser, approve, and copy the code.
 2. A second notification, **Enter your Claude code**, stays on your screen. Long-press (or pull down) the notification, paste the code into the box and tap **Submit**.

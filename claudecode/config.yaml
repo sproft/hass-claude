@@ -65,7 +65,7 @@ schema:
     - str
   unattended_mode: bool
   remote_control: bool
-  login_notify_service: str?
+  login_notify_service: match(^([a-z0-9_]+(, ?[a-z0-9_]+)*)?$)?
 environment:
   TERM: xterm-256color
   NODE_OPTIONS: "--max-old-space-size=512"

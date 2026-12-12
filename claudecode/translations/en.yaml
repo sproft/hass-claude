@@ -84,12 +84,13 @@ configuration:
   login_notify_service:
     name: Sign-in Notification Service
     description: >-
-      Name of a Home Assistant mobile app notify service, without the 'notify.'
-      prefix (for example mobile_app_my_phone). If Claude is signed out when the
-      app starts, the sign-in link is sent to that phone as a tappable
+      Name of one or more Home Assistant mobile app notify services, without the
+      'notify.' prefix and separated by commas (for example
+      mobile_app_my_phone,mobile_app_my_tablet). If Claude is signed out when the
+      app starts, the sign-in link is sent to those devices as a tappable
       notification, followed by a second notification with a box to paste the code
-      into. Leave empty to turn this off. You can also run 'claude-login-notify'
-      in the terminal.
+      into. Run 'claude-login-notify --list' in the terminal to see the exact
+      names. Leave empty to turn this off.
 
 network:
   7681/tcp: Web Terminal (ttyd)

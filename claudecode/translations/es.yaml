@@ -90,12 +90,13 @@ configuration:
   login_notify_service:
     name: Servicio de Notificación de Inicio de Sesión
     description: >-
-      Nombre de un servicio notify de la app móvil de Home Assistant, sin el
-      prefijo 'notify.' (por ejemplo mobile_app_mi_telefono). Si Claude no tiene
-      la sesión iniciada cuando arranca la app, el enlace de inicio de sesión se
-      envía a ese teléfono como notificación, seguido de otra notificación con un
-      cuadro para pegar el código. Déjalo vacío para desactivarlo. También puedes
-      ejecutar 'claude-login-notify' en el terminal.
+      Nombre de uno o más servicios notify de la app móvil de Home Assistant, sin
+      el prefijo 'notify.' y separados por comas (por ejemplo
+      mobile_app_mi_telefono,mobile_app_mi_tablet). Si Claude no tiene la sesión
+      iniciada cuando arranca la app, el enlace de inicio de sesión se envía a
+      esos dispositivos como notificación, seguido de otra notificación con un
+      cuadro para pegar el código. Ejecuta 'claude-login-notify --list' en el
+      terminal para ver los nombres exactos. Déjalo vacío para desactivarlo.
 
 network:
   7681/tcp: Terminal Web (ttyd)

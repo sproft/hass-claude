@@ -382,7 +382,7 @@ CMD ["/bin/bash", "-c", "\
     COLORS='background=#eff1f5,foreground=#4c4f69,cursor=#dc8a78'; \
   fi && \
   if [ -n \"$LOGIN_NOTIFY\" ]; then \
-    echo \"[INFO] login_notify_service set - if Claude is signed out, the sign-in link goes to notify.$LOGIN_NOTIFY\"; \
+    echo \"[INFO] login_notify_service set - if Claude is signed out, the sign-in link goes to: $LOGIN_NOTIFY\"; \
     ( claude-login-notify --if-signed-out --notify \"$LOGIN_NOTIFY\" || echo '[WARN] claude-login-notify did not finish a sign-in' ) & \
   fi && \
   if [ \"$REMOTE_CONTROL\" = \"true\" ]; then \
