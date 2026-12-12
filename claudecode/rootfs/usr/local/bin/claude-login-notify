@@ -17,12 +17,17 @@ Supervisor token, only while a sign-in is running, and acts only on the
 CLAUDE_LOGIN_CODE action. The code is never logged or stored.
 
 Usage:
-  claude-login-notify [--notify SERVICE] [--if-signed-out] [--timeout SECONDS]
+  claude-login-notify [--notify SERVICES] [--if-signed-out] [--timeout SECONDS]
                       [--config-dir DIR]
+  claude-login-notify --list
 
-  --notify        notify service name without the `notify.` prefix, for example
-                  mobile_app_my_phone. Defaults to the `login_notify_service`
-                  app option.
+  --notify        one or more notify service names without the `notify.` prefix,
+                  separated by commas, for example
+                  mobile_app_my_phone,mobile_app_my_tablet. Every device gets
+                  the notifications, and a code submitted from any of them is
+                  used. Defaults to the `login_notify_service` app option.
+  --list          print the mobile app notify services this Home Assistant has,
+                  so you can copy the exact names, then exit.
   --if-signed-out exit quietly, doing nothing, if Claude is already signed in
                   (used by the boot script).
   --config-dir    sign in to a separate Claude config folder instead of the
@@ -61,14 +66,59 @@ def ha_post(path, body):
     urllib.request.urlopen(req, timeout=15).read()
 
 
-def notify(service, title, message, data=None):
-    ha_post(f"services/notify/{service}",
-            {"title": title, "message": message, "data": data or {}})
+def parse_services(value):
+    """Split a comma-separated list of notify service names, validating each."""
+    names = []
+    for part in (value or "").split(","):
+        name = part.strip()
+        if name.startswith("notify."):
+            name = name[len("notify."):]
+        if not name:
+            continue
+        if not SERVICE.match(name):
+            raise ValueError(f"Invalid notify service name: {name!r}")
+        if name not in names:
+            names.append(name)
+    return names
 
 
-def clear(service, tag):
-    ha_post(f"services/notify/{service}",
-            {"message": "clear_notification", "data": {"tag": tag}})
+def notify(services, title, message, data=None):
+    """Send to every device. A device that fails does not stop the others."""
+    sent = 0
+    for service in services:
+        try:
+            ha_post(f"services/notify/{service}",
+                    {"title": title, "message": message, "data": data or {}})
+            sent += 1
+        except Exception as exc:
+            print(f"Could not notify {service}: {exc}", file=sys.stderr)
+    if not sent:
+        raise RuntimeError("No notification could be sent to any device")
+
+
+def clear(services, tag):
+    for service in services:
+        try:
+            ha_post(f"services/notify/{service}",
+                    {"message": "clear_notification", "data": {"tag": tag}})
+        except Exception:
+            pass
+
+
+def list_services():
+    req = urllib.request.Request(f"{API}/services",
+                                 headers={"Authorization": f"Bearer {TOKEN}"})
+    data = json.load(urllib.request.urlopen(req, timeout=15))
+    names = sorted(name for d in data if d.get("domain") == "notify"
+                   for name in d.get("services", {}) if name.startswith("mobile_app_"))
+    if not names:
+        print("No mobile app notify services found. Is the Home Assistant "
+              "companion app installed and signed in on your phone?")
+        return 1
+    print("Mobile app notify services (use these names, separate several with commas):")
+    for name in names:
+        print(f"  {name}")
+    return 0
 
 
 def signed_in(env):
@@ -91,23 +141,25 @@ def default_service():
 async def main():
     ap = argparse.ArgumentParser(description="Sign in to Claude through phone notifications")
     ap.add_argument("--notify")
+    ap.add_argument("--list", action="store_true")
     ap.add_argument("--if-signed-out", action="store_true")
     ap.add_argument("--timeout", type=int, default=600)
     ap.add_argument("--config-dir")
     a = ap.parse_args()
 
-    service = (a.notify or default_service()).strip()
-    if service.startswith("notify."):
-        service = service[len("notify."):]
-    if not service:
-        print("No notify service: pass --notify or set the login_notify_service option.",
-              file=sys.stderr)
-        return 2
-    if not SERVICE.match(service):
-        print(f"Invalid notify service name: {service!r}", file=sys.stderr)
-        return 2
     if not TOKEN:
         print("SUPERVISOR_TOKEN is not set; this must run inside the app.", file=sys.stderr)
+        return 2
+    if a.list:
+        return list_services()
+    try:
+        services = parse_services(a.notify or default_service())
+    except ValueError as exc:
+        print(exc, file=sys.stderr)
+        return 2
+    if not services:
+        print("No notify service: pass --notify, run --list to see the names, "
+              "or set the login_notify_service option.", file=sys.stderr)
         return 2
 
     env = os.environ.copy()
@@ -151,10 +203,10 @@ async def main():
         if m and re.search(re.escape(m.group(0)) + r"\s", buf):
             sent = True
             buf = ""
-            notify(service, "Sign in to Claude",
+            notify(services, "Sign in to Claude",
                    "Tap to open the sign-in page. Approve, then copy the code it shows.",
                    {"url": m.group(0), "tag": "claude_login_link"})
-            notify(service, "Enter your Claude code",
+            notify(services, "Enter your Claude code",
                    "After approving, long-press this, paste the code, tap Submit.",
                    {"tag": "claude_login_code",
                     "push": {"interruption-level": "time-sensitive"},
@@ -162,7 +214,7 @@ async def main():
                                  "behavior": "textInput",
                                  "textInputButtonTitle": "Submit",
                                  "textInputPlaceholder": "Paste code here"}]})
-            print("Sent the sign-in link and code box to your phone.", flush=True)
+            print(f"Sent the sign-in link and code box to {len(services)} device(s).", flush=True)
 
     loop.add_reader(master, on_output)
 
@@ -205,8 +257,8 @@ async def main():
     ok = proc.returncode == 0 and signed_in(env)
     try:
         for tag in ("claude_login_code", "claude_login_link"):
-            clear(service, tag)
-        notify(service, "Claude sign-in " + ("worked" if ok else "failed"),
+            clear(services, tag)
+        notify(services, "Claude sign-in " + ("worked" if ok else "failed"),
                "You are signed in." if ok else "Run claude-login-notify in the terminal to try again.",
                {"tag": "claude_login_result"})
     except Exception as exc:  # notification problems must not hide the real result
