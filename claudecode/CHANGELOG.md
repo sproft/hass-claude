@@ -2,6 +2,11 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.2.85] - 2026-12-12
+
+### Added
+- **`remote_control` option.** When on, the boot starts `claude remote-control` in a detached tmux session named `remote-control`, in the working directory, wrapped in a loop that restarts it after 30 seconds if it exits. Remote Control runs as a server that accepts several concurrent sessions, so you can start new chats from the Claude mobile app or claude.ai/code without opening the terminal, and they survive an app restart without anyone retyping the command. Until you have signed in with a Claude subscription the command exits immediately and the loop simply retries, so the server comes up on its own once you are signed in. Off by default, and independent of `session_persistence` and `auto_continue`. Sessions it starts read the same `settings.json`, so the privileged-action guard hook applies to them.
+
 ## [1.2.84] - 2026-08-24
 
 ### Added

@@ -244,6 +244,7 @@ CMD ["/bin/bash", "-c", "\
   THEME=$(jq -r '.terminal_theme // \"dark\"' /data/options.json) && \
   SESSION_PERSIST=$(jq -r '.session_persistence // false' /data/options.json) && \
   AUTO_CONTINUE=$(jq -r '.auto_continue // false' /data/options.json) && \
+  REMOTE_CONTROL=$(jq -r 'if .remote_control == true then true else false end' /data/options.json) && \
   ENABLE_MCP=$(jq -r 'if .enable_mcp == false then false else true end' /data/options.json) && \
   UNATTENDED_MODE=$(jq -r 'if .unattended_mode == true then true else false end' /data/options.json) && \
   if [ \"$UNATTENDED_MODE\" = \"true\" ]; then \
@@ -377,6 +378,12 @@ CMD ["/bin/bash", "-c", "\
     COLORS='background=#1e1e2e,foreground=#cdd6f4,cursor=#f5e0dc'; \
   else \
     COLORS='background=#eff1f5,foreground=#4c4f69,cursor=#dc8a78'; \
+  fi && \
+  if [ \"$REMOTE_CONTROL\" = \"true\" ]; then \
+    echo '[INFO] remote_control enabled - starting claude remote-control in tmux session remote-control'; \
+    tmux has-session -t remote-control 2>/dev/null || \
+      tmux new-session -d -s remote-control -c \"$WORK_DIR\" \
+        'while true; do claude remote-control; echo \"[remote-control] exited, retrying in 30s\"; sleep 30; done'; \
   fi && \
   if [ \"$SESSION_PERSIST\" = \"true\" ]; then \
     if [ \"$AUTO_CONTINUE\" = \"true\" ]; then \

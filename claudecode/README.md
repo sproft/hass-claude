@@ -184,6 +184,7 @@ Change these on the app's **Configuration** tab.
 |---|---|---|
 | `session_persistence` | `false` | Keep your session alive across browser refreshes and disconnects |
 | `auto_continue` | `false` | Jump straight back into your last conversation on start. Needs `session_persistence: true` |
+| `remote_control` | `false` | Run `claude remote-control` in the background on every start, so you can start and use several chats from the Claude mobile app or claude.ai/code. See below |
 | `terminal_theme` | `dark` | Terminal colours, `dark` or `light` |
 | `terminal_font_size` | `14` | Terminal font size in pixels, 10 to 24 |
 | `auto_update_claude` | `false` | Download the newest Claude Code release in the background on every start |
@@ -210,6 +211,12 @@ While `unattended_mode` is on, guard actions on the confirm list are refused ins
 Two more mechanical notes. If you had set a custom `permissions.defaultMode` yourself (for example `acceptEdits`), turning `unattended_mode` on replaces it with a logged warning, and turning it off restores your previous value; with no previous value the key is simply removed, including one you (or an older version of this app) had set by hand, so re-enable `unattended_mode` if that is how you got it there. And if a future Claude Code release stops honouring `IS_SANDBOX`, the boot detects that, leaves the normal prompting mode in place and says so loudly in the log, instead of writing a setting that would make the CLI refuse to launch as root on every restart.
 
 ---
+
+## Several chats from your phone
+
+Set `remote_control: true` and restart the app. The app then runs `claude remote-control` in a background tmux session called `remote-control`, every time it starts. Open the Claude mobile app or claude.ai/code, find the session for this app and start as many new chats as you like. Each runs here, in your working directory, with the same settings and safety guard as the terminal. Nothing needs to be typed in the terminal.
+
+You must be signed in with a Claude subscription. Until you are, the command exits straight away and the app retries every 30 seconds, so it connects by itself once you have signed in. To check on it, open the terminal and run `tmux attach -t remote-control` (detach again with `Ctrl-b d`). Turn `auto_continue` off if you want a plain shell in the terminal rather than a Claude conversation.
 
 ## Keeping your session alive
 

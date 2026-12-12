@@ -79,6 +79,14 @@ configuration:
       de forma predeterminada. Deja activada la Barrera de Acciones
       Privilegiadas mientras esto esté habilitado; es el único límite que queda
       sin los avisos.
+  remote_control:
+    name: Servidor de Control Remoto
+    description: >-
+      Inicia 'claude remote-control' en una sesión tmux en segundo plano cada vez que
+      arranca la app, para que puedas abrir y usar varias conversaciones desde la
+      app móvil de Claude o claude.ai/code sin tocar el terminal. Requiere iniciar
+      sesión con una suscripción de Claude; mientras no lo hayas hecho, reintenta
+      cada 30 segundos.
 
 network:
   7681/tcp: Terminal Web (ttyd)

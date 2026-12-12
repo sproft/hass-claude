@@ -1,6 +1,6 @@
 name: Claude Code
 description: Run Claude Code AI assistant inside Home Assistant to create automations, debug issues, and manage your smart home configuration
-version: "1.2.84"
+version: "1.2.85"
 slug: claudecode
 url: https://github.com/sproft/hass-claude
 arch:
@@ -47,6 +47,7 @@ options:
     - homeassistant.restart
     - hassio.supervisor_restart
   unattended_mode: false
+  remote_control: false
 schema:
   enable_mcp: bool
   terminal_font_size: int(10,24)
@@ -62,6 +63,7 @@ schema:
   confirm_actions:
     - str
   unattended_mode: bool
+  remote_control: bool
 environment:
   TERM: xterm-256color
   NODE_OPTIONS: "--max-old-space-size=512"
