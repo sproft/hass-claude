@@ -95,8 +95,9 @@ configuration:
       mobile_app_mi_telefono,mobile_app_mi_tablet). Si Claude no tiene la sesión
       iniciada cuando arranca la app, el enlace de inicio de sesión se envía a
       esos dispositivos como notificación, seguido de otra notificación con un
-      cuadro para pegar el código. Ejecuta 'claude-login-notify --list' en el
-      terminal para ver los nombres exactos. Déjalo vacío para desactivarlo.
+      cuadro para pegar el código. Inicia la app una vez y mira su pestaña
+      Registro, o ejecuta 'claude-login-notify --list' en el terminal, para ver
+      los nombres exactos. Déjalo vacío para desactivarlo.
 
 network:
   7681/tcp: Terminal Web (ttyd)

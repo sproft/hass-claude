@@ -94,8 +94,9 @@ configuration:
       mobile_app_meu_telefone,mobile_app_meu_tablet). Se o Claude estiver
       desconectado quando o app iniciar, o link de login é enviado a esses
       dispositivos como notificação, seguido de outra notificação com uma caixa
-      para colar o código. Execute 'claude-login-notify --list' no terminal para
-      ver os nomes exatos. Deixe vazio para desativar.
+      para colar o código. Inicie o app uma vez e veja a aba Registro, ou execute
+      'claude-login-notify --list' no terminal, para ver os nomes exatos. Deixe
+      vazio para desativar.
 
 network:
   7681/tcp: Terminal Web (ttyd)
