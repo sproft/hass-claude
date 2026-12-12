@@ -89,8 +89,9 @@ configuration:
       mobile_app_my_phone,mobile_app_my_tablet). If Claude is signed out when the
       app starts, the sign-in link is sent to those devices as a tappable
       notification, followed by a second notification with a box to paste the code
-      into. Run 'claude-login-notify --list' in the terminal to see the exact
-      names. Leave empty to turn this off.
+      into. Run the app once and look in its Log tab, or run 'claude-login-notify
+      --list' in the terminal, to see the exact names. Leave empty to turn this
+      off.
 
 network:
   7681/tcp: Web Terminal (ttyd)
