@@ -81,6 +81,15 @@ configuration:
       starts, so you can open and run several chats from the Claude mobile app or
       claude.ai/code without touching the terminal. Needs a Claude subscription
       sign-in; until you are signed in it retries every 30 seconds.
+  login_notify_service:
+    name: Sign-in Notification Service
+    description: >-
+      Name of a Home Assistant mobile app notify service, without the 'notify.'
+      prefix (for example mobile_app_my_phone). If Claude is signed out when the
+      app starts, the sign-in link is sent to that phone as a tappable
+      notification, followed by a second notification with a box to paste the code
+      into. Leave empty to turn this off. You can also run 'claude-login-notify'
+      in the terminal.
 
 network:
   7681/tcp: Web Terminal (ttyd)

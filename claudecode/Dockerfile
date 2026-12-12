@@ -118,7 +118,8 @@ COPY rootfs/root/.bashrc /root/.bashrc
 # executable so they run under the AppArmor profile (/usr/local/** is ixr).
 COPY rootfs/usr/local/bin/ha-privileged-guard.sh /usr/local/bin/ha-privileged-guard.sh
 COPY rootfs/usr/local/bin/ha-guard-configure.sh /usr/local/bin/ha-guard-configure.sh
-RUN chmod +x /usr/local/bin/ha-privileged-guard.sh /usr/local/bin/ha-guard-configure.sh
+COPY rootfs/usr/local/bin/claude-login-notify /usr/local/bin/claude-login-notify
+RUN chmod +x /usr/local/bin/ha-privileged-guard.sh /usr/local/bin/ha-guard-configure.sh /usr/local/bin/claude-login-notify
 
 # Ensure .bashrc is sourced for login shells too
 RUN echo 'source ~/.bashrc' > /root/.profile
@@ -245,6 +246,7 @@ CMD ["/bin/bash", "-c", "\
   SESSION_PERSIST=$(jq -r '.session_persistence // false' /data/options.json) && \
   AUTO_CONTINUE=$(jq -r '.auto_continue // false' /data/options.json) && \
   REMOTE_CONTROL=$(jq -r 'if .remote_control == true then true else false end' /data/options.json) && \
+  LOGIN_NOTIFY=$(jq -r '.login_notify_service // empty' /data/options.json) && \
   ENABLE_MCP=$(jq -r 'if .enable_mcp == false then false else true end' /data/options.json) && \
   UNATTENDED_MODE=$(jq -r 'if .unattended_mode == true then true else false end' /data/options.json) && \
   if [ \"$UNATTENDED_MODE\" = \"true\" ]; then \
@@ -378,6 +380,10 @@ CMD ["/bin/bash", "-c", "\
     COLORS='background=#1e1e2e,foreground=#cdd6f4,cursor=#f5e0dc'; \
   else \
     COLORS='background=#eff1f5,foreground=#4c4f69,cursor=#dc8a78'; \
+  fi && \
+  if [ -n \"$LOGIN_NOTIFY\" ]; then \
+    echo \"[INFO] login_notify_service set - if Claude is signed out, the sign-in link goes to notify.$LOGIN_NOTIFY\"; \
+    ( claude-login-notify --if-signed-out --notify \"$LOGIN_NOTIFY\" || echo '[WARN] claude-login-notify did not finish a sign-in' ) & \
   fi && \
   if [ \"$REMOTE_CONTROL\" = \"true\" ]; then \
     echo '[INFO] remote_control enabled - starting claude remote-control in tmux session remote-control'; \
