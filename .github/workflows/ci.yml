@@ -173,16 +173,41 @@ jobs:
 
       - name: Expected tools are installed
         run: |
+          # check NAME [CMD...] fails the step when NAME is not on PATH, or
+          # when CMD exits non-zero; otherwise it prints the first line CMD
+          # writes (or "installed" when there is no CMD). The previous
+          # `command -v X >/dev/null && echo ...` lines could not fail: under
+          # `sh -e` a failure on the left of an && list does not stop the
+          # script, so a missing tool only skipped its own line, and just the
+          # last line was ever enforced.
+          # docker is deliberately not checked: 369d6f3 (1.2.69) removed
+          # docker-cli from the image together with docker_api.
           docker run --rm hass-claude-test:amd64 sh -eu -c '
-            command -v claude   >/dev/null && echo "claude:   $(claude --version 2>&1 | head -n1)"
-            command -v jq       >/dev/null && echo "jq:       $(jq --version)"
-            command -v ttyd     >/dev/null && echo "ttyd:     installed"
-            command -v node     >/dev/null && echo "node:     $(node --version)"
-            command -v npm      >/dev/null && echo "npm:      $(npm --version)"
-            command -v hass-mcp >/dev/null && echo "hass-mcp: installed"
-            command -v tmux     >/dev/null && echo "tmux:     $(tmux -V)"
-            command -v docker   >/dev/null && echo "docker:   $(docker --version)"
-            command -v rg       >/dev/null && echo "rg:       $(rg --version | head -n1)"
+            failed=0
+            check() {
+              name=$1; shift
+              if ! command -v "$name" >/dev/null 2>&1; then
+                echo "::error::$name is not on PATH in the image"
+                failed=1
+              elif [ $# -eq 0 ]; then
+                printf "%-10s%s\n" "$name:" installed
+              elif out=$("$@"); then
+                printf "%-10s%s\n" "$name:" "$(printf "%s\n" "$out" | head -n1)"
+              else
+                echo "::error::$name is on PATH but $* failed"
+                [ -z "$out" ] || printf "%s\n" "$out"
+                failed=1
+              fi
+            }
+            check claude   claude --version
+            check jq       jq --version
+            check ttyd
+            check node     node --version
+            check npm      npm --version
+            check hass-mcp
+            check tmux     tmux -V
+            check rg       rg --version
+            exit "$failed"
           '
 
       - name: Boot smoke runs the real script with ttyd stubbed out
