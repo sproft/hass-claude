@@ -118,7 +118,8 @@ COPY rootfs/root/.bashrc /root/.bashrc
 # executable so they run under the AppArmor profile (/usr/local/** is ixr).
 COPY rootfs/usr/local/bin/ha-privileged-guard.sh /usr/local/bin/ha-privileged-guard.sh
 COPY rootfs/usr/local/bin/ha-guard-configure.sh /usr/local/bin/ha-guard-configure.sh
-RUN chmod +x /usr/local/bin/ha-privileged-guard.sh /usr/local/bin/ha-guard-configure.sh
+COPY rootfs/usr/local/bin/claude-login-notify /usr/local/bin/claude-login-notify
+RUN chmod +x /usr/local/bin/ha-privileged-guard.sh /usr/local/bin/ha-guard-configure.sh /usr/local/bin/claude-login-notify
 
 # Ensure .bashrc is sourced for login shells too
 RUN echo 'source ~/.bashrc' > /root/.profile
@@ -244,6 +245,8 @@ CMD ["/bin/bash", "-c", "\
   THEME=$(jq -r '.terminal_theme // \"dark\"' /data/options.json) && \
   SESSION_PERSIST=$(jq -r '.session_persistence // false' /data/options.json) && \
   AUTO_CONTINUE=$(jq -r '.auto_continue // false' /data/options.json) && \
+  REMOTE_CONTROL=$(jq -r 'if .remote_control == true then true else false end' /data/options.json) && \
+  LOGIN_NOTIFY=$(jq -r '.login_notify_service // empty' /data/options.json) && \
   ENABLE_MCP=$(jq -r 'if .enable_mcp == false then false else true end' /data/options.json) && \
   UNATTENDED_MODE=$(jq -r 'if .unattended_mode == true then true else false end' /data/options.json) && \
   if [ \"$UNATTENDED_MODE\" = \"true\" ]; then \
@@ -377,6 +380,28 @@ CMD ["/bin/bash", "-c", "\
     COLORS='background=#1e1e2e,foreground=#cdd6f4,cursor=#f5e0dc'; \
   else \
     COLORS='background=#eff1f5,foreground=#4c4f69,cursor=#dc8a78'; \
+  fi && \
+  if true; then \
+    ( for i in 1 2 3 4 5 6; do \
+        NAMES=$(timeout 20 claude-login-notify --list 2>/dev/null | sed -n 's/^  //p' | tr '\n' ',' | sed 's/,$//'); \
+        [ -n \"$NAMES\" ] && break; sleep 10; \
+      done; \
+      if [ -n \"$NAMES\" ]; then \
+        echo \"[INFO] Mobile app notify services you can use for login_notify_service (comma-separate to use several): $NAMES\"; \
+        if [ -z \"$LOGIN_NOTIFY\" ]; then echo '[INFO] login_notify_service is empty - copy one of the names above into it (separate several with commas) to get sign-in links on your phone'; fi; \
+      else \
+        echo '[WARN] Could not list mobile app notify services (Home Assistant not ready, or no companion app registered)'; \
+      fi ) & \
+  fi && \
+  if [ -n \"$LOGIN_NOTIFY\" ]; then \
+    echo \"[INFO] login_notify_service set - if Claude is signed out, the sign-in link goes to: $LOGIN_NOTIFY\"; \
+    ( claude-login-notify --if-signed-out --notify \"$LOGIN_NOTIFY\" || echo '[WARN] claude-login-notify did not finish a sign-in' ) & \
+  fi && \
+  if [ \"$REMOTE_CONTROL\" = \"true\" ]; then \
+    echo '[INFO] remote_control enabled - starting claude remote-control in tmux session remote-control'; \
+    tmux has-session -t remote-control 2>/dev/null || \
+      tmux new-session -d -s remote-control -c \"$WORK_DIR\" \
+        'while true; do claude remote-control; echo \"[remote-control] exited, retrying in 30s\"; sleep 30; done'; \
   fi && \
   if [ \"$SESSION_PERSIST\" = \"true\" ]; then \
     if [ \"$AUTO_CONTINUE\" = \"true\" ]; then \

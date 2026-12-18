@@ -78,6 +78,25 @@ configuration:
       aviso no log e restaurado quando esta opção é desativada. Desativado por
       padrão. Mantenha a Barreira de Ações Privilegiadas ativa enquanto isso
       estiver habilitado; é o único limite que resta sem os avisos.
+  remote_control:
+    name: Servidor de Controle Remoto
+    description: >-
+      Inicia 'claude remote-control' em uma sessão tmux em segundo plano toda vez que
+      o app inicia, para que você possa abrir e usar várias conversas pelo app
+      móvel do Claude ou claude.ai/code sem tocar no terminal. Requer login com uma
+      assinatura do Claude; enquanto você não estiver conectado, ele tenta de novo
+      a cada 30 segundos.
+  login_notify_service:
+    name: Serviço de Notificação de Login
+    description: >-
+      Nome de um ou mais serviços notify do app móvel do Home Assistant, sem o
+      prefixo 'notify.' e separados por vírgulas (por exemplo
+      mobile_app_meu_telefone,mobile_app_meu_tablet). Se o Claude estiver
+      desconectado quando o app iniciar, o link de login é enviado a esses
+      dispositivos como notificação, seguido de outra notificação com uma caixa
+      para colar o código. Inicie o app uma vez e veja a aba Registro, ou execute
+      'claude-login-notify --list' no terminal, para ver os nomes exatos. Deixe
+      vazio para desativar.
 
 network:
   7681/tcp: Terminal Web (ttyd)
