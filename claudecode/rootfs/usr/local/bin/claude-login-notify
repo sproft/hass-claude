@@ -14,7 +14,11 @@ let you select the text). This helper does the same sign-in, but:
 The submitted text arrives as a `mobile_app_notification_action` event. This
 script subscribes to Home Assistant's websocket, using the app's own
 Supervisor token, only while a sign-in is running, and acts only on the
-CLAUDE_LOGIN_CODE action. The code is never logged or stored.
+CLAUDE_LOGIN_CODE action. The helper never logs or stores the code (Home
+Assistant's recorder may still keep the event, as it does for other events).
+If the websocket cannot be set up, nothing is sent and the helper fails
+straight away; if it drops during a sign-in, the sign-in ends with a failure
+notification. Only one sign-in runs at a time.
 
 Usage:
   claude-login-notify [--notify SERVICES] [--if-signed-out] [--timeout SECONDS]
@@ -35,6 +39,7 @@ Usage:
 """
 import argparse
 import asyncio
+import errno
 import fcntl
 import json
 import os
@@ -46,10 +51,19 @@ import sys
 import termios
 import urllib.request
 
-import websockets  # a declared dependency of hass-mcp, which this image installs
+import websockets  # installed in the image next to hass-mcp
 
 ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07]*\x07|\r")
-URL = re.compile(r"https://[^\s\"'<>]+")
+# Only the CLI's sign-in page counts as the link, so a change in what else the
+# CLI prints (auto_update_claude can swap it underneath the app) cannot make
+# the helper send some other URL.
+URL = re.compile(r"https://(?:[a-z0-9-]+\.)*(?:claude\.ai|claude\.com|anthropic\.com)"
+                 r"/oauth/authorize\?[^\s\"'<>]+")
+# Characters a sign-in code can contain (base64url plus the # separator).
+# Anything else, control characters included, is dropped before typing.
+CODE_CHARS = re.compile(r"[^A-Za-z0-9._~#-]")
+MAX_CODE = 512
+LOCK = "/tmp/claude-login-notify.lock"
 SERVICE = re.compile(r"^[a-z0-9_]+$")
 ACTION = "CLAUDE_LOGIN_CODE"
 API = "http://supervisor/core/api"
@@ -168,9 +182,73 @@ async def main():
         env["CLAUDE_CONFIG_DIR"] = a.config_dir
     env["BROWSER"] = "true"  # never try to open a browser inside the container
 
+    # One sign-in at a time: a boot run and a manual run waiting together would
+    # both type the same code and could overwrite each other's result.
+    lock = open(LOCK, "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        if exc.errno not in (errno.EAGAIN, errno.EACCES):
+            raise
+        print("Another claude-login-notify sign-in is already running; "
+              "use the notifications it sent.", file=sys.stderr)
+        return 1
+
     if a.if_signed_out and signed_in(env):
         return 0
 
+    # Set up the websocket before anything else, so a Home Assistant problem
+    # fails here, before any notification goes out.
+    try:
+        ws = await connect_events()
+    except Exception as exc:
+        print(f"Could not subscribe to Home Assistant events: {exc}", file=sys.stderr)
+        print("Sign-in failed.", flush=True)
+        return 1
+
+    try:
+        ok, reason = await sign_in(ws, services, env, a.timeout)
+    finally:
+        await ws.close()
+
+    try:
+        for tag in ("claude_login_code", "claude_login_link"):
+            await asyncio.to_thread(clear, services, tag)
+        await asyncio.to_thread(
+            notify, services, "Claude sign-in " + ("worked" if ok else "failed"),
+            "You are signed in." if ok else
+            f"{reason} Run claude-login-notify in the terminal to try again.".strip(),
+            {"tag": "claude_login_result"})
+    except Exception as exc:  # notification problems must not hide the real result
+        print(f"Could not send the result notification: {exc}", file=sys.stderr)
+    print("Signed in." if ok else f"Sign-in failed. {reason}".strip(), flush=True)
+    return 0 if ok else 1
+
+
+async def connect_events():
+    """Open the websocket, authenticate, and confirm the event subscription."""
+    ws = await websockets.connect(WS, open_timeout=15)
+    try:
+        await asyncio.wait_for(ws.recv(), 15)  # auth_required
+        await ws.send(json.dumps({"type": "auth", "access_token": TOKEN}))
+        if json.loads(await asyncio.wait_for(ws.recv(), 15)).get("type") != "auth_ok":
+            raise RuntimeError("websocket authentication failed")
+        await ws.send(json.dumps({"id": 1, "type": "subscribe_events",
+                                  "event_type": "mobile_app_notification_action"}))
+        while True:
+            msg = json.loads(await asyncio.wait_for(ws.recv(), 15))
+            if msg.get("id") == 1 and msg.get("type") == "result":
+                break
+        if not msg.get("success"):
+            raise RuntimeError(f"subscribe_events was refused: {msg.get('error')}")
+        return ws
+    except BaseException:
+        await ws.close()
+        raise
+
+
+async def sign_in(ws, services, env, timeout):
+    """Run the CLI sign-in. Returns (ok, reason for a failure)."""
     master, slave = pty.openpty()
     # A very wide terminal keeps the sign-in URL on one line.
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 50, 2000, 0, 0))
@@ -183,7 +261,30 @@ async def main():
     loop = asyncio.get_running_loop()
     buf = ""
     sent = False
-    done = asyncio.Event()
+    failure = []
+    background = set()
+
+    async def send_prompts(url):
+        # Runs in a thread so slow notify calls do not block the event loop.
+        try:
+            await asyncio.to_thread(
+                notify, services, "Sign in to Claude",
+                "Tap to open the sign-in page. Approve, then copy the code it shows.",
+                {"url": url, "tag": "claude_login_link"})
+            await asyncio.to_thread(
+                notify, services, "Enter your Claude code",
+                "After approving, long-press this, paste the code, tap Submit.",
+                {"tag": "claude_login_code",
+                 "push": {"interruption-level": "time-sensitive"},
+                 "actions": [{"action": ACTION, "title": "Enter code",
+                              "behavior": "textInput",
+                              "textInputButtonTitle": "Submit",
+                              "textInputPlaceholder": "Paste code here"}]})
+            print(f"Sent the sign-in link and code box to {len(services)} device(s).", flush=True)
+        except Exception as exc:
+            print(f"Could not send the sign-in notifications: {exc}", file=sys.stderr)
+            failure.append("The sign-in notifications could not be sent.")
+            proc.kill()
 
     def on_output():
         nonlocal buf, sent
@@ -203,68 +304,59 @@ async def main():
         if m and re.search(re.escape(m.group(0)) + r"\s", buf):
             sent = True
             buf = ""
-            notify(services, "Sign in to Claude",
-                   "Tap to open the sign-in page. Approve, then copy the code it shows.",
-                   {"url": m.group(0), "tag": "claude_login_link"})
-            notify(services, "Enter your Claude code",
-                   "After approving, long-press this, paste the code, tap Submit.",
-                   {"tag": "claude_login_code",
-                    "push": {"interruption-level": "time-sensitive"},
-                    "actions": [{"action": ACTION, "title": "Enter code",
-                                 "behavior": "textInput",
-                                 "textInputButtonTitle": "Submit",
-                                 "textInputPlaceholder": "Paste code here"}]})
-            print(f"Sent the sign-in link and code box to {len(services)} device(s).", flush=True)
+            task = asyncio.ensure_future(send_prompts(m.group(0)))
+            background.add(task)
+            task.add_done_callback(background.discard)
+        else:
+            buf = buf[-65536:]
 
     loop.add_reader(master, on_output)
 
     async def listen():
-        async with websockets.connect(WS) as ws:
-            await ws.recv()  # auth_required
-            await ws.send(json.dumps({"type": "auth", "access_token": TOKEN}))
-            if json.loads(await ws.recv()).get("type") != "auth_ok":
-                raise RuntimeError("Home Assistant websocket auth failed")
-            await ws.send(json.dumps({"id": 1, "type": "subscribe_events",
-                                      "event_type": "mobile_app_notification_action"}))
-            async for raw in ws:
-                data = json.loads(raw).get("event", {}).get("data", {})
-                if data.get("action") != ACTION:
-                    continue
-                code = (data.get("reply_text") or "").strip()
-                if not code or proc.poll() is not None:
-                    continue
-                print(f"Received a code ({len(code)} characters); entering it.", flush=True)
-                os.write(master, code.encode())
-                await asyncio.sleep(0.3)
-                os.write(master, b"\r")
+        async for raw in ws:
+            data = json.loads(raw).get("event", {}).get("data", {})
+            if data.get("action") != ACTION:
+                continue
+            raw_code = (data.get("reply_text") or "").strip()
+            code = CODE_CHARS.sub("", raw_code)[:MAX_CODE]
+            if not code or proc.poll() is not None:
+                continue
+            dropped = len(raw_code) - len(code)
+            note = f", dropped {dropped} character(s) a code cannot contain" if dropped else ""
+            print(f"Received a code ({len(code)} characters{note}); entering it.", flush=True)
+            os.write(master, code.encode())
+            await asyncio.sleep(0.3)
+            os.write(master, b"\r")
 
     async def wait_exit():
         while proc.poll() is None:
             await asyncio.sleep(0.5)
-        done.set()
 
-    tasks = [asyncio.create_task(listen()), asyncio.create_task(wait_exit())]
+    listener = asyncio.create_task(listen())
+    waiter = asyncio.create_task(wait_exit())
     try:
-        await asyncio.wait_for(done.wait(), timeout=a.timeout)
-    except asyncio.TimeoutError:
-        proc.kill()
-        print("Timed out waiting for the sign-in.", flush=True)
+        done, _ = await asyncio.wait({listener, waiter}, timeout=timeout,
+                                     return_when=asyncio.FIRST_COMPLETED)
+        if not done:
+            failure.append("Timed out waiting for the sign-in.")
+        elif waiter not in done:
+            # The listener stopped first: Home Assistant restarted or the
+            # websocket dropped, so a submitted code could never arrive.
+            exc = listener.exception()
+            print(f"Lost the Home Assistant connection: {exc or 'closed'}", file=sys.stderr)
+            failure.append("Lost the connection to Home Assistant.")
     finally:
-        for t in tasks:
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait()
+        for t in (listener, waiter, *background):
             t.cancel()
         loop.remove_reader(master)
+        os.close(master)
 
-    ok = proc.returncode == 0 and signed_in(env)
-    try:
-        for tag in ("claude_login_code", "claude_login_link"):
-            clear(services, tag)
-        notify(services, "Claude sign-in " + ("worked" if ok else "failed"),
-               "You are signed in." if ok else "Run claude-login-notify in the terminal to try again.",
-               {"tag": "claude_login_result"})
-    except Exception as exc:  # notification problems must not hide the real result
-        print(f"Could not send the result notification: {exc}", file=sys.stderr)
-    print("Signed in." if ok else "Sign-in failed.", flush=True)
-    return 0 if ok else 1
+    ok = proc.returncode == 0 and not failure and signed_in(env)
+    return ok, (failure[0] if failure else "")
+
 
 
 sys.exit(asyncio.run(main()))

@@ -193,7 +193,7 @@ Change these on the app's **Configuration** tab.
 |---|---|---|
 | `session_persistence` | `false` | Keep your session alive across browser refreshes and disconnects |
 | `auto_continue` | `false` | Jump straight back into your last conversation on start. Needs `session_persistence: true` |
-| `remote_control` | `false` | Run `claude remote-control` in the background on every start, so you can start and use several chats from the Claude mobile app or claude.ai/code. See below |
+| `remote_control` | `false` | Run `claude remote-control` in the background on every start, so you can start and use several chats from the Claude mobile app or claude.ai/code. Does not start while `unattended_mode` is on. See below |
 | `login_notify_service` | _(empty)_ | One or more mobile app notify services, separated by commas, such as `mobile_app_my_phone`. If Claude is signed out on start, the sign-in link and a code box arrive as notifications on those devices. See below |
 | `terminal_theme` | `dark` | Terminal colours, `dark` or `light` |
 | `terminal_font_size` | `14` | Terminal font size in pixels, 10 to 24 |
@@ -226,17 +226,21 @@ Two more mechanical notes. If you had picked a permission mode yourself (for exa
 
 Set `remote_control: true` and restart the app. The app then runs `claude remote-control` in a background tmux session called `remote-control`, every time it starts. Open the Claude mobile app or claude.ai/code, find the session for this app and start as many new chats as you like. Each runs here, in your working directory, with the same settings and safety guard as the terminal. Nothing needs to be typed in the terminal.
 
+**This opens the app to your Claude account.** With `remote_control` on, anyone who can use your Claude account can run Claude inside this app, with the same access to your Home Assistant configuration as the terminal. Treat access to your Claude account like access to your Home Assistant admin account.
+
+`remote_control` does not start while `unattended_mode` is on, because chats from the Claude app would then run with no permission prompts. The app's **Log** tab shows an error saying so; turn one of the two off and restart the app.
+
 You must be signed in with a Claude subscription. Until you are, the command exits straight away and the app retries every 30 seconds, so it connects by itself once you have signed in. To check on it, open the terminal and run `tmux attach -t remote-control` (detach again with `Ctrl-b d`). Turn `auto_continue` off if you want a plain shell in the terminal rather than a Claude conversation.
 
 ### Signing in from your phone
 
-Copying the sign-in link out of the terminal is awkward on a phone, and the Home Assistant app's web view often will not let you select it. Set `login_notify_service` to your phone's notify service without the `notify.` prefix, for example `mobile_app_my_phone`. To see the exact names, start the app and open its **Log** tab: it lists the mobile app notify services Home Assistant has, and says so again whenever the option is empty. You can also run `claude-login-notify --list` in the terminal. To notify several devices, separate the names with commas (`mobile_app_my_phone,mobile_app_my_tablet`); each gets the notifications, and a code submitted from any of them is used. Then, whenever Claude is signed out as the app starts:
+Copying the sign-in link out of the terminal is awkward on a phone, and the Home Assistant app's web view often will not let you select it. Set `login_notify_service` to your phone's notify service without the `notify.` prefix, for example `mobile_app_my_phone`. To see the exact names, run `claude-login-notify --list` in the terminal. Once `remote_control` is on or this option is set, the app's **Log** tab also lists them on every start. To notify several devices, separate the names with commas (`mobile_app_my_phone,mobile_app_my_tablet`); each gets the notifications, and a code submitted from any of them is used. Then, whenever Claude is signed out as the app starts:
 
 1. A notification titled **Sign in to Claude** arrives. Tap it to open the sign-in page in your phone's browser, approve, and copy the code.
 2. A second notification, **Enter your Claude code**, stays on your screen. Long-press (or pull down) the notification, paste the code into the box and tap **Submit**.
 3. A last notification says whether the sign-in worked.
 
-You can also run it by hand at any time with `claude-login-notify` in the terminal. It only listens for the code while a sign-in is running, never stores or logs the code, and works on the iOS companion app (the text box is an actionable notification, so the Android app may behave differently).
+You can also run it by hand at any time with `claude-login-notify` in the terminal. It only listens for the code while a sign-in is running and never stores or logs the code itself (Home Assistant's recorder may still keep the notification event, like any other event). Only one sign-in runs at a time, and if the connection to Home Assistant drops during a sign-in you get a failure notification straight away. It works on the iOS companion app (the text box is an actionable notification, so the Android app may behave differently).
 
 ## Keeping your session alive
 

@@ -60,7 +60,7 @@ RUN case "${BUILD_ARCH}" in \
 RUN NPM_CONFIG_PREFIX=/opt/npm-global npm install -g @anthropic-ai/claude-code
 
 # Install hass-mcp for Home Assistant integration
-RUN pip3 install --no-cache-dir --break-system-packages hass-mcp
+RUN pip3 install --no-cache-dir --break-system-packages hass-mcp websockets
 
 # Install mbpoll (Modbus command line tool) from source.
 # Pinned to v1.5.4 — building from a moving `main` is a supply-chain risk.
@@ -402,7 +402,7 @@ CMD ["/bin/bash", "-c", "\
   else \
     COLORS='background=#eff1f5,foreground=#4c4f69,cursor=#dc8a78'; \
   fi && \
-  if true; then \
+  if [ \"$REMOTE_CONTROL\" = \"true\" ] || [ -n \"$LOGIN_NOTIFY\" ]; then \
     ( for i in 1 2 3 4 5 6; do \
         NAMES=$(timeout 20 claude-login-notify --list 2>/dev/null | sed -n 's/^  //p' | tr '\n' ',' | sed 's/,$//'); \
         [ -n \"$NAMES\" ] && break; sleep 10; \
@@ -419,10 +419,14 @@ CMD ["/bin/bash", "-c", "\
     ( claude-login-notify --if-signed-out --notify \"$LOGIN_NOTIFY\" || echo '[WARN] claude-login-notify did not finish a sign-in' ) & \
   fi && \
   if [ \"$REMOTE_CONTROL\" = \"true\" ]; then \
-    echo '[INFO] remote_control enabled - starting claude remote-control in tmux session remote-control'; \
-    tmux has-session -t remote-control 2>/dev/null || \
-      tmux new-session -d -s remote-control -c \"$WORK_DIR\" \
-        'while true; do claude remote-control; echo \"[remote-control] exited, retrying in 30s\"; sleep 30; done'; \
+    if [ \"$UNATTENDED_MODE\" = \"true\" ]; then \
+      echo '[ERROR] remote_control was not started because unattended_mode is on: chats from the Claude app would run with no permission prompts. Turn one of the two off and restart the app.'; \
+    else \
+      echo '[INFO] remote_control enabled - starting claude remote-control in tmux session remote-control'; \
+      tmux has-session -t remote-control 2>/dev/null || \
+        tmux new-session -d -s remote-control -c \"$WORK_DIR\" \
+          'while true; do claude remote-control; echo \"[remote-control] exited, retrying in 30s\"; sleep 30; done'; \
+    fi; \
   fi && \
   if [ \"$SESSION_PERSIST\" = \"true\" ]; then \
     if [ \"$AUTO_CONTINUE\" = \"true\" ]; then \

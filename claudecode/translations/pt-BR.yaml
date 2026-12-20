@@ -85,7 +85,8 @@ configuration:
       o app inicia, para que você possa abrir e usar várias conversas pelo app
       móvel do Claude ou claude.ai/code sem tocar no terminal. Requer login com uma
       assinatura do Claude; enquanto você não estiver conectado, ele tenta de novo
-      a cada 30 segundos.
+      a cada 30 segundos. Não inicia enquanto o Modo Não Assistido estiver ativado.
+      Qualquer pessoa que possa usar sua conta do Claude poderá usar o Claude neste app.
   login_notify_service:
     name: Serviço de Notificação de Login
     description: >-

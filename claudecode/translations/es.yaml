@@ -86,7 +86,8 @@ configuration:
       arranca la app, para que puedas abrir y usar varias conversaciones desde la
       app móvil de Claude o claude.ai/code sin tocar el terminal. Requiere iniciar
       sesión con una suscripción de Claude; mientras no lo hayas hecho, reintenta
-      cada 30 segundos.
+      cada 30 segundos. No se inicia mientras el Modo Desatendido esté activado.
+      Cualquiera que pueda usar tu cuenta de Claude podrá usar Claude en esta app.
   login_notify_service:
     name: Servicio de Notificación de Inicio de Sesión
     description: >-
