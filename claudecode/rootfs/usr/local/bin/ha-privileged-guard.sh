@@ -16,13 +16,16 @@
 # hard-coded HERE, in a script that lives on the read-only /usr/local tree
 # (AppArmor: /usr/local/** is ixr). The writable policy file can only ADD to the
 # baseline, never remove from it, and if that file is missing or corrupt the
-# hook fails CLOSED to the baseline rather than open. So config drift, an
-# accidental wipe, or an interrupted session cannot silently disable the floor.
-# The one lever that disables the guard is an explicit {"enabled":false}, which
-# is what the app writes when guard_privileged_actions is turned off. A fully
-# adversarial agent with shell write access can still tamper with its own
-# settings; this is a strong safety net against mistakes and drift, not a
-# sandbox against deliberate self-sabotage.
+# hook fails CLOSED to the baseline rather than open. The hook is registered
+# from the managed settings baked into the image
+# (/etc/claude-code/managed-settings.json), because `disableAllHooks` in a user,
+# project or local settings file turns off every hook except a managed one. So
+# config drift, an accidental wipe, or an interrupted session cannot silently
+# disable the floor. The one lever that disables the guard is an explicit
+# {"enabled":false}, which is what the app writes when guard_privileged_actions
+# is turned off. A fully adversarial agent with shell write access can still
+# tamper with its own settings; this is a strong safety net against mistakes and
+# drift, not a sandbox against deliberate self-sabotage.
 #
 # Contract (Claude Code PreToolUse hook):
 #   - Full tool call arrives as JSON on stdin: {tool_name, tool_input, ...}.
@@ -47,9 +50,10 @@ CONFIG="${HA_GUARD_CONFIG:-/root/.claude/ha-guard.json}"
 # config.yaml): they are derived when a tool call writes onto the guard's own
 # files, so the header's "mistakes and drift" promise holds under
 # bypassPermissions too, where no ordinary permission prompt would catch an
-# unintended write. tamper_policy (the guard's policy file) is deny-tier;
-# tamper_settings (the settings file carrying the hook + deny floor) is
-# confirm-tier so an attended "add a permission rule for me" flow still works.
+# unintended write. tamper_policy (the guard's policy file and its managed
+# settings) is deny-tier; tamper_settings (a Claude Code settings file, the
+# user's or a project's) is confirm-tier so an attended "add a permission rule
+# for me" flow still works.
 BUILTIN_DENY="homeassistant.stop supervisor.core_stop supervisor.watchdog_disable hassio.host_reboot hassio.host_shutdown hassio.os_update guard.tamper_policy"
 BUILTIN_CONFIRM="homeassistant.restart hassio.supervisor_restart guard.tamper_settings"
 
@@ -203,35 +207,65 @@ hassio.supervisor_restart"
     || _api '/os/update'; } && out="$out
 hassio.os_update"
 
-  # Shell writes onto the guard's own files: the policy file, or the settings
-  # file carrying the hook registration and the permissions.deny floor. Only
-  # WRITE shapes are matched (a redirect onto the file, tee, an mv/cp whose
-  # DESTINATION is the file, sed -i); reading the same files with cat/grep/jq,
-  # or a cp FROM them to a backup, stays allowed. The $unq prefix consumes
-  # complete quoted strings before the verb, so a write shape mentioned as
-  # DATA (`grep "tee .../ha-guard.json" notes.md`, an echo of a restore
-  # recipe) is never matched -- the same data-vs-command discipline _HA_CLI
-  # applies above. The accepted residual miss is a write nested inside a
-  # quoted interpreter string (`bash -c "... > .../ha-guard.json"`), the same
-  # trade-off the header documents for wrappers. The mv/cp destination must
-  # end the command apart from a redirection, a comment or a separator, so a
-  # cp FROM the file to a backup stays a read. Both the /root/.claude
-  # spelling and its symlink target are covered.
-  local gp='(/root/\.claude|/homeassistant/\.claudecode)/ha-guard\.json' \
-        sp='(/root/\.claude|/homeassistant/\.claudecode)/settings\.json' \
-        unq='^(([^"'"'"']*("[^"]*"|'"'"'[^'"'"']*'"'"'))*[^"'"'"']*[^"'"'"'[:alnum:]_]|)'
-  _writes_to() {
-    _m "$unq"'>>?[[:space:]]*[\"'"'"']*'"$1"'([^[:alnum:]_.]|$)' \
-    || _m "$unq"'tee[[:space:]]+(-[a-z]+[[:space:]]+)*[\"'"'"']*'"$1"'([^[:alnum:]_.]|$)' \
-    || _m "$unq"'(mv|cp)[[:space:]][^|;&>]*[[:space:]][\"'"'"']*'"$1"'[\"'"'"']*[[:space:]]*([;&|)#]|[0-9]*[<>]|$)' \
-    || _m "$unq"'sed[[:space:]]+-[a-z]*i[^|;&]*[[:space:]][\"'"'"']*'"$1"'([^[:alnum:]_.]|$)'
-  }
-  _writes_to "$gp" && out="$out
-guard.tamper_policy"
-  _writes_to "$sp" && out="$out
-guard.tamper_settings"
+  # Shell writes onto the guard's own files. Only a command that names one of
+  # them pays for the matching.
+  case "$cmd" in
+    *ha-guard.json* | *settings.json* | *settings.local.json* | */etc/claude-code/*)
+      derive_guard_file_writes ;;
+  esac
 
   printf '%s\n' "$out"
+}
+
+# Called from derive_bash_actions, whose `cmd`, `out` and `_m` it uses. Derives
+#   guard.tamper_policy    a write onto ha-guard.json, or onto the managed
+#                          settings that ship in the image
+#   guard.tamper_settings  a write onto a Claude Code settings file: the user
+#                          one (hook registration, permissions.deny floor) or a
+#                          project's (which can hold `disableAllHooks`)
+#
+# Only WRITE shapes are matched (a redirect onto the file, tee, an mv/cp whose
+# DESTINATION is the file, sed -i); reading the same files with cat/grep/jq, or
+# a cp FROM them to a backup, stays allowed. Everything before the verb has to
+# be unquoted text or complete quoted strings, so a write shape mentioned as
+# DATA (`grep "tee .../ha-guard.json" notes.md`, an echo of a restore recipe) is
+# never matched -- the same data-vs-command discipline _HA_CLI applies above.
+# The accepted residual miss is a write nested inside a quoted interpreter
+# string (`bash -c "... > .../ha-guard.json"`), the same trade-off the header
+# documents for wrappers. The mv/cp destination must end the command apart from
+# a redirection, a comment or a separator, so a cp FROM the file to a backup
+# stays a read.
+#
+# One file has many spellings: /root/.claude and the /homeassistant/.claudecode
+# it links to, ~/.claude, "$HOME"/.claude, a project's relative .claude. So the
+# folder is matched by name instead of by absolute path. When the shell is
+# already in that folder, because of a `cd` in this command or an earlier one,
+# the bare file name counts too.
+derive_guard_file_writes() {
+  local q="[\"']*" word='[^[:space:];|&<>]*' str="(\"[^\"]*\"|'[^']*')" dir
+  local args="([^|;&\"']|$str)*" end='([^[:alnum:]_.]|$)'
+  # Text allowed before a redirect, and before a verb (which also needs a word
+  # boundary: `tee`, not `committee`).
+  local pre="^([^\"']|$str)*" verb="^(([^\"']|$str)*[^\"'[:alnum:]_])?"
+  local folder="$word\\.claude(code)?$q/+$q"
+
+  dir="$(printf '%s' "$input" | jq -r '.cwd // empty' 2>/dev/null || true)"
+  case "$dir" in
+    */.claude | */.claudecode) folder="($folder|$q(\\./)?)" ;;
+    *) _m "$verb(cd|pushd)[[:space:]]+$word\\.claude(code)?$q/*$q([[:space:];|&)]|\$)" \
+         && folder="($folder|$q(\\./)?)" ;;
+  esac
+
+  _writes_to() {
+    _m "$pre>>?[[:space:]]*$1$end" \
+    || _m "${verb}tee[[:space:]]+(-[a-z]+[[:space:]]+)*$1$end" \
+    || _m "$verb(mv|cp)[[:space:]][^|;&>]*[[:space:]]$1${q}[[:space:]]*([;&|)#]|[0-9]*[<>]|\$)" \
+    || _m "${verb}sed[[:space:]]+(${args}[[:space:]])?(-[a-z]*i|--in-place)${args}[[:space:]]$1$end"
+  }
+  _writes_to "(${folder}ha-guard\\.json|$q/etc/claude-code/$word)" && out="$out
+guard.tamper_policy"
+  _writes_to "${folder}settings(\\.local)?\\.json" && out="$out
+guard.tamper_settings"
 }
 
 actions=""
@@ -249,20 +283,22 @@ case "$tool" in
     [ -n "$cmd" ] && actions="$(derive_bash_actions "$cmd")"
     ;;
   Write|Edit|MultiEdit|NotebookEdit)
-    # Guard-file tamper protection. These tools never touch HA services, so the
-    # only question is the target path. Both the /root/.claude spelling and its
-    # symlink target under /homeassistant/.claudecode must match: readlink
-    # closes the gap between them, and if it cannot resolve (target does not
-    # exist yet, or busybox quirks) the raw path still matches one spelling.
+    # Guard-file tamper protection, for the same files as
+    # derive_guard_file_writes above. These tools never touch HA services, so
+    # the only question is the target path, which Claude Code always sends as an
+    # absolute one. A symlink can still hide the real target: readlink closes
+    # that gap, and if it cannot resolve (target does not exist yet, or busybox
+    # quirks) the raw path still matches.
     fp="$(printf '%s' "$input" | jq -r '.tool_input.file_path // .tool_input.notebook_path // empty' 2>/dev/null || true)"
     [ -n "$fp" ] || exit 0
     rp="$(readlink -f -- "$fp" 2>/dev/null || true)"
     [ -n "$rp" ] || rp="$fp"
     for p in "$fp" "$rp"; do
       case "$p" in
-        /root/.claude/ha-guard.json|/homeassistant/.claudecode/ha-guard.json)
+        */.claude/ha-guard.json | */.claudecode/ha-guard.json | /etc/claude-code/*)
           actions="guard.tamper_policy" ;;
-        /root/.claude/settings.json|/homeassistant/.claudecode/settings.json)
+        */.claude/settings.json | */.claude/settings.local.json | \
+        */.claudecode/settings.json | */.claudecode/settings.local.json)
           [ "$actions" = "guard.tamper_policy" ] || actions="guard.tamper_settings" ;;
       esac
     done
@@ -350,9 +386,9 @@ fi
 
 if [ "$decision" = "deny" ]; then
   if [ "$matched" = "guard.tamper_policy" ]; then
-    reason="Blocked by the Home Assistant privileged-action guard: that file is the guard's own policy file, managed by this app from its options, and the next app start regenerates it anyway. Editing it directly would change a safety policy without the user's say-so. If the user wants the policy changed, point them at the guard_privileged_actions / disallow_actions / confirm_actions options on the app's Configuration tab. Do NOT try another path or another tool to reach the same file, and do NOT hand the user a shell command, an escape prefix, or any other recipe for bypassing this."
+    reason="Blocked by the Home Assistant privileged-action guard: that file belongs to the guard itself. This app manages it and puts it back on the next start, and editing it directly would change a safety policy without the user's say-so. If the user wants the policy changed, point them at the guard_privileged_actions / disallow_actions / confirm_actions options on the app's Configuration tab. Do NOT try another path or another tool to reach the same file, and do NOT hand the user a shell command, an escape prefix, or any other recipe for bypassing this."
   elif [ "$promoted" = "true" ] && [ "$matched" = "guard.tamper_settings" ]; then
-    reason="Blocked by the Home Assistant privileged-action guard: unattended_mode is on, and that file is the Claude Code settings file carrying the guard's hook registration and permission deny floor. With nobody present to review a change to it, the edit is refused. Note what you wanted to change and why, and let the user make the edit in an attended session. Do NOT route around this refusal yourself, and do NOT hand the user a shell command, an escape prefix, or any other recipe for bypassing it."
+    reason="Blocked by the Home Assistant privileged-action guard: unattended_mode is on, and that is a Claude Code settings file, which can weaken or switch off the guard. With nobody present to review a change to it, the edit is refused. Note what you wanted to change and why, and let the user make the edit in an attended session. Do NOT route around this refusal yourself, and do NOT hand the user a shell command, an escape prefix, or any other recipe for bypassing it."
   elif [ "$promoted" = "true" ]; then
     reason="The Home Assistant privileged-action guard normally lets '${matched}' run after human confirmation, but unattended_mode is on and nobody is present to confirm, so it is refused rather than left waiting on a prompt. Prefer reloading a specific YAML domain (for example automation.reload) if that is enough. If the action is genuinely required, note it plainly and let the user run it in an attended session or from the Home Assistant UI (Settings > System), or turn unattended_mode off first. Do NOT route around this refusal yourself, and do NOT hand the user a shell command, an escape prefix, or any other recipe for bypassing it."
   else
@@ -360,7 +396,7 @@ if [ "$decision" = "deny" ]; then
   fi
 else
   if [ "$matched" = "guard.tamper_settings" ]; then
-    reason="The Home Assistant privileged-action guard asks for human confirmation before this file is edited: it is the Claude Code settings file carrying the guard's hook registration and permission deny floor, so a wrong edit can quietly weaken a safety boundary. Explain exactly what you will change and why, and let the user approve."
+    reason="The Home Assistant privileged-action guard asks for human confirmation before this file is edited: it is a Claude Code settings file. Those hold the guard's hook registration and permission deny floor, or can switch hooks off, so a wrong edit can quietly weaken a safety boundary. Explain exactly what you will change and why, and let the user approve."
   else
     reason="The Home Assistant privileged-action guard requires human confirmation for '${matched}'. Explain to the user what you need and why, and let them approve. A full restart causes a short outage; prefer reloading a specific YAML domain if that is enough. After any state-changing call, re-read the entity to confirm it actually took effect rather than trusting the call's return."
   fi

@@ -21,8 +21,16 @@ OPTIONS_FILE="${HA_GUARD_OPTIONS:-/data/options.json}"
 GUARD_FILE="${HA_GUARD_CONFIG:-/root/.claude/ha-guard.json}"
 HOOK_CMD="${HA_GUARD_HOOK:-/usr/local/bin/ha-privileged-guard.sh}"
 # Write/Edit/MultiEdit/NotebookEdit are on the matcher for guard-file tamper
-# protection only: the hook exits immediately for any file that is not the
-# guard's own policy or settings file, so ordinary edits stay un-prompted.
+# protection only: the hook exits immediately for any file that is not one of
+# the guard's own or a Claude Code settings file, so ordinary edits stay
+# un-prompted.
+#
+# The image registers the same hook in /etc/claude-code/managed-settings.json,
+# where `disableAllHooks` cannot reach it. This registration stays because
+# Claude Code ignores that file when a claude.ai organization delivers managed
+# settings of its own. Keep the two identical (CI compares them). With the guard
+# turned off only this one is removed; the managed hook then reads
+# enabled:false from the policy file and lets everything through.
 MATCHER="Bash|Write|Edit|MultiEdit|NotebookEdit|mcp__homeassistant__call_service_tool|mcp__homeassistant__restart_ha"
 
 # Defaults must mirror the `options:` block in claudecode/config.yaml. They are

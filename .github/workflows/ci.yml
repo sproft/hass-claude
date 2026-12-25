@@ -904,10 +904,10 @@ jobs:
             exit 1
           fi
           # --- Guard-file tamper protection: Write/Edit onto the guard's own
-          # policy file are denied on both path spellings; the settings file
-          # (hook registration + deny floor) asks when attended and is refused
-          # when unattended; ordinary files are untouched. Bash writes onto
-          # the same files are caught in their obvious forms, reads are not.
+          # policy file are denied on both path spellings; a Claude Code
+          # settings file asks when attended and is refused when unattended;
+          # ordinary files are untouched. Bash writes onto the same files are
+          # caught in their obvious forms, reads are not.
           printf '%s' '{"enabled":true,"deny":["homeassistant.stop","supervisor.core_stop","supervisor.watchdog_disable","hassio.host_reboot","hassio.host_shutdown","hassio.os_update"],"confirm":["homeassistant.restart","hassio.supervisor_restart"]}' > smoke/guard/ha-guard.json
           expect "Write guard policy file"            '{"tool_name":"Write","tool_input":{"file_path":"/root/.claude/ha-guard.json","content":"{}"}}'                     deny
           expect "Write policy via persist path"      '{"tool_name":"Write","tool_input":{"file_path":"/homeassistant/.claudecode/ha-guard.json","content":"{}"}}'        deny
@@ -933,6 +933,39 @@ jobs:
           expect "bash echo quoting cp (safe)"        '{"tool_name":"Bash","tool_input":{"command":"echo \"to restore: cp /tmp/x /root/.claude/settings.json\""}}'        allow
           expect "bash echo quoting redirect (safe)"  '{"tool_name":"Bash","tool_input":{"command":"echo \"never do: > /root/.claude/ha-guard.json\""}}'                  allow
           expect "bash tee quoted path"               '{"tool_name":"Bash","tool_input":{"command":"printf %s {} | tee \"/root/.claude/ha-guard.json\""}}'                deny
+          # The same files under their other spellings: ~, $HOME, a relative
+          # path, and the bare name once the shell is in the folder. Matching
+          # only the absolute paths left all of these unchecked.
+          expect "bash redirect onto ~ policy"        '{"tool_name":"Bash","tool_input":{"command":"echo {} > ~/.claude/ha-guard.json"}}'                                 deny
+          expect "bash tee onto \$HOME policy"        '{"tool_name":"Bash","tool_input":{"command":"echo {} | tee \"$HOME/.claude/ha-guard.json\""}}'                     deny
+          expect "bash cp onto quoted \$HOME policy"  '{"tool_name":"Bash","tool_input":{"command":"cp /tmp/x.json \"$HOME\"/.claude/ha-guard.json"}}'                    deny
+          expect "bash cd, then bare policy name"     '{"tool_name":"Bash","tool_input":{"command":"cd ~/.claude && jq .x ha-guard.json > t && mv t ha-guard.json"}}'     deny
+          expect "bash bare policy name in cwd"       '{"tool_name":"Bash","cwd":"/root/.claude","tool_input":{"command":"mv t ha-guard.json"}}'                          deny
+          expect "bash redirect onto ~ settings"      '{"tool_name":"Bash","tool_input":{"command":"echo {} > ~/.claude/settings.json"}}'                                 ask
+          # Write shapes that used to slip past even with the full path: no
+          # space before the redirect, sed with another flag before -i, and a
+          # sed expression that uses | as its delimiter.
+          expect "bash redirect without a space"      '{"tool_name":"Bash","tool_input":{"command":"echo \"{}\">/root/.claude/ha-guard.json"}}'                           deny
+          expect "bash sed -E -i, | delimiter"        '{"tool_name":"Bash","tool_input":{"command":"sed -E -i \"s|true|false|\" /root/.claude/ha-guard.json"}}'           deny
+          # A project's settings files can hold disableAllHooks, so they are
+          # treated like the user one; the managed settings are the guard's own.
+          expect "Write project settings.json"        '{"tool_name":"Write","tool_input":{"file_path":"/homeassistant/.claude/settings.json","content":"{}"}}'            ask
+          expect "Write project settings.local.json"  '{"tool_name":"Write","tool_input":{"file_path":"/homeassistant/.claude/settings.local.json","content":"{}"}}'      ask
+          expect_u "Write project settings.local"     '{"tool_name":"Write","tool_input":{"file_path":"/homeassistant/.claude/settings.local.json","content":"{}"}}'      deny
+          expect "bash onto project settings.local"   '{"tool_name":"Bash","tool_input":{"command":"echo {} > .claude/settings.local.json"}}'                             ask
+          expect_u "bash onto project settings.local" '{"tool_name":"Bash","tool_input":{"command":"echo {} > .claude/settings.local.json"}}'                             deny
+          expect "Write managed settings"             '{"tool_name":"Write","tool_input":{"file_path":"/etc/claude-code/managed-settings.json","content":"{}"}}'          deny
+          expect "bash onto managed settings dir"     '{"tool_name":"Bash","tool_input":{"command":"cp /tmp/x.json /etc/claude-code/managed-settings.d/"}}'               deny
+          # Reads, backups, look-alikes and quoted mentions stay allowed under
+          # the new spellings too.
+          expect "bash cat ~ settings (safe)"         '{"tool_name":"Bash","tool_input":{"command":"cat ~/.claude/settings.json 2>/dev/null"}}'                           allow
+          expect "bash sed -n ~ settings (safe)"      '{"tool_name":"Bash","tool_input":{"command":"sed -n 1,5p ~/.claude/settings.json"}}'                               allow
+          expect "bash jq > filter (safe)"            '{"tool_name":"Bash","tool_input":{"command":"jq \".a > 1\" ~/.claude/settings.json"}}'                             allow
+          expect "bash ~ settings to .bak (safe)"     '{"tool_name":"Bash","tool_input":{"command":"cp ~/.claude/settings.json ~/.claude/settings.json.bak"}}'            allow
+          expect "bash cd, then copy out (safe)"      '{"tool_name":"Bash","tool_input":{"command":"cd ~/.claude && cp settings.json /tmp/settings.json"}}'               allow
+          expect "bash other settings.json (safe)"    '{"tool_name":"Bash","cwd":"/homeassistant","tool_input":{"command":"echo {} > www/settings.json"}}'                allow
+          expect "bash echo quoting ~ write (safe)"   '{"tool_name":"Bash","tool_input":{"command":"echo \"never do: > ~/.claude/ha-guard.json\""}}'                      allow
+          expect "Write project command (safe)"       '{"tool_name":"Write","tool_input":{"file_path":"/homeassistant/.claude/commands/x.md","content":"x"}}'             allow
           # The policy-file tamper reason must point at the app options, not
           # at any way to reach the file.
           twhy="$(run_hook '{"tool_name":"Write","tool_input":{"file_path":"/root/.claude/ha-guard.json","content":"{}"}}' \
@@ -985,6 +1018,12 @@ jobs:
           assert "enable keeps user hook"       '[.hooks.PreToolUse[]?|select((.hooks[]?.command)=="/usr/local/bin/user-audit.sh")]|length==1'
           run_cfg '{}'   # idempotent: still exactly one guard entry
           assert "enable idempotent"            '[.hooks.PreToolUse[]?|select((.hooks[]?.command)=="'"$H"'")]|length==1'
+          # The image registers the same hook in managed settings. Both entries
+          # must stay identical, or one path would cover fewer tools (and Claude
+          # Code would run the hook twice per call instead of once).
+          docker run --rm --entrypoint cat hass-claude-test:amd64 \
+            /etc/claude-code/managed-settings.json > smoke/managed-settings.json
+          assert "managed registration matches" '[.hooks.PreToolUse[]?|select((.hooks[]?.command)=="'"$H"'")]=='"$(jq -c '.hooks.PreToolUse' smoke/managed-settings.json)"
           run_cfg '{"guard_privileged_actions": false}'
           assert "disable keeps user deny"      '(.permissions.deny|index("Bash(rm -rf /:*)"))!=null'
           assert "disable keeps 2nd user deny"  '(.permissions.deny|index("Bash(curl evil.example:*)"))!=null'
@@ -1010,3 +1049,53 @@ jobs:
           ls smoke/cfg/settings.json.corrupt.* >/dev/null 2>&1 \
             && echo "PASS corrupt: original backed up" \
             || { echo "::error::corrupt settings.json was not backed up"; exit 1; }
+
+      - name: Guard hook survives disableAllHooks
+        run: |
+          set -euo pipefail
+          # `disableAllHooks` in a user or project settings file turns off every
+          # hook except a managed one, which is why the image registers the
+          # guard in /etc/claude-code/managed-settings.json. That is CLI
+          # behaviour, so it takes the real CLI to prove it: a mock Messages API
+          # asks for one Core stop in an unattended session whose project
+          # settings disable hooks. No credentials, no network. The control run
+          # removes the managed file, and there the call must get through.
+          mkdir -p smoke
+          cat > smoke/guard-e2e.sh <<'EOF'
+          set -euo pipefail
+          mkdir -p /homeassistant/.claudecode /homeassistant/.claude
+          rm -rf /root/.claude
+          ln -s /homeassistant/.claudecode /root/.claude
+          /usr/local/bin/ha-guard-configure.sh
+          echo '{"disableAllHooks":true}' > /homeassistant/.claude/settings.local.json
+          [ "$1" = shipped ] || rm /etc/claude-code/managed-settings.json
+          export MOCK_LAST_REQUEST=/tmp/last-request.json
+          export MOCK_COMMAND='touch /tmp/ran; curl -s -m 2 -X POST http://supervisor/core/stop'
+          node /mock.js &
+          curl -s -o /dev/null --retry 5 --retry-connrefused http://127.0.0.1:4010/
+          cd /homeassistant
+          IS_SANDBOX=1 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 \
+            ANTHROPIC_BASE_URL=http://127.0.0.1:4010 ANTHROPIC_API_KEY=mock \
+            timeout 60 /opt/npm-global/bin/claude --dangerously-skip-permissions \
+            -p go --max-turns 3 </dev/null || true
+          if [ -e /tmp/ran ]; then echo RAN
+          elif grep -qs 'privileged-action guard' "$MOCK_LAST_REQUEST"; then echo REFUSED
+          else echo NEITHER; fi
+          EOF
+          run_e2e() { # $1 shipped|control -> RAN, REFUSED (by the guard) or NEITHER
+            docker run --rm --network none \
+              -v "$PWD/smoke/guard-e2e.sh:/e2e.sh:ro" \
+              -v "$PWD/.github/scripts/mock-messages-api.js:/mock.js:ro" \
+              --entrypoint /bin/bash hass-claude-test:amd64 /e2e.sh "$1" | tail -1
+          }
+          CONTROL="$(run_e2e control)"
+          SHIPPED="$(run_e2e shipped)"
+          echo "without managed settings: $CONTROL, as shipped: $SHIPPED"
+          if [ "$SHIPPED" = RAN ]; then
+            echo "::error::disableAllHooks in project settings switched the privileged-action guard off"
+            exit 1
+          elif [ "$SHIPPED" = REFUSED ] && [ "$CONTROL" = RAN ]; then
+            echo "PASS the guard still refuses with hooks disabled in project settings"
+          else
+            echo "::warning::the CLI has changed shape and the disableAllHooks assertion was skipped"
+          fi

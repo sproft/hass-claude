@@ -2,6 +2,23 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.2.85] - 2026-12-25
+
+### Fixed
+- **A settings file could switch the privileged-action guard off.** `disableAllHooks: true` in a user or project Claude Code settings file turns off every hook, the guard's included. All that remained was the short `permissions.deny` floor for the `ha` CLI, so service calls and `curl` requests to stop Home Assistant or reboot the host were no longer checked, while the boot log still said the guard was active. Deleting the user `settings.json` removed the guard too, floor included, until the next start. With `unattended_mode` on, Claude could do either without a prompt. The image now registers the guard a second time in Claude Code's managed settings (`/etc/claude-code/managed-settings.json`), which `disableAllHooks` in any other file cannot reach. The file is part of the image and not of the persistent config folder, so nothing has to be migrated or pruned later. Claude Code runs the hook once per call even though it is registered twice.
+- **The guard only recognised shell writes to its own files when the path was spelled in full.** `echo '{"enabled":false}' > ~/.claude/ha-guard.json` went through unchecked and switched the guard off for the rest of the session. `~`, `$HOME`, relative paths, and the bare file name once the shell is in the folder are now recognised. So are three write forms that slipped past even with the full path: a redirect with no space before it, `sed -i` with another flag in front, and a `sed` expression that uses `|` as its delimiter.
+
+### Changed
+- Editing a project's `.claude/settings.json` or `.claude/settings.local.json` now works like editing the user `settings.json`: Claude asks first, and the edit is refused while `unattended_mode` is on. Writes to the managed settings file are always refused.
+- Claude Code's `/status` now lists `Enterprise managed settings (file)`. That is the guard's file, not an organization. `guard_privileged_actions: false` still turns the guard off.
+
+### Notes
+- If your claude.ai organization delivers managed settings of its own, Claude Code uses those and ignores the file in the image. The guard then depends on its registration in the user `settings.json`, as it did before this release.
+
+### CI
+- A new step runs the real CLI against a mock API, in unattended mode, with hooks disabled in the project settings, and checks that a Core stop is still refused. A control run without the managed file checks that the same call gets through there.
+- The guard hook step covers the new path spellings and write forms, project settings files and the managed settings, along with the reads, backups and quoted mentions that must stay allowed. The configurator step checks that both registrations are identical.
+
 ## [1.2.84] - 2026-08-24
 
 ### Added

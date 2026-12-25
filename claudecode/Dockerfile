@@ -119,6 +119,13 @@ COPY rootfs/root/.bashrc /root/.bashrc
 COPY rootfs/usr/local/bin/ha-privileged-guard.sh /usr/local/bin/ha-privileged-guard.sh
 COPY rootfs/usr/local/bin/ha-guard-configure.sh /usr/local/bin/ha-guard-configure.sh
 RUN chmod +x /usr/local/bin/ha-privileged-guard.sh /usr/local/bin/ha-guard-configure.sh
+# The same hook, registered in Claude Code's managed settings: `disableAllHooks`
+# in a user, project or local settings file turns off every hook except a
+# managed one. The app cannot write under /etc (AppArmor: /etc/** is r), and the
+# file is not in the persistent config folder, so it always matches the
+# installed version. guard_privileged_actions still switches the guard off,
+# through ha-guard.json.
+COPY rootfs/etc/claude-code/managed-settings.json /etc/claude-code/managed-settings.json
 
 # Ensure .bashrc is sourced for login shells too
 RUN echo 'source ~/.bashrc' > /root/.profile
