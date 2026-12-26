@@ -324,6 +324,10 @@ Moving one of the six built-in blocks into `confirm_actions` will **not** turn i
 
 Also note that if you run Claude in one-off mode (`claude "..."`) there is nobody to answer a confirmation prompt, so anything on the confirm list fails safe toward not running. With `unattended_mode` on, confirm-tier actions are refused outright with an explanation instead, in every kind of session.
 
+### Every command is refused with "blocking because onFailure is block"
+
+The safety guard could not run, so Claude Code refuses the call instead of letting it through unchecked. Restart the app first. If it keeps happening, set `guard_privileged_actions: false` to get going again, and please [open an issue](https://github.com/sproft/hass-claude/issues) with what the app's **Log** tab shows.
+
 ### `claude: command not found`, or a permission error
 
 Update to the latest version first, since several older releases had this. If it survives the update, uninstall and reinstall the app: Home Assistant does not always reload an app's security profile on an in-place update.

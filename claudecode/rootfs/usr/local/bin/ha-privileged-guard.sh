@@ -19,8 +19,10 @@
 # hook fails CLOSED to the baseline rather than open. The hook is registered
 # from the managed settings baked into the image
 # (/etc/claude-code/managed-settings.json), because `disableAllHooks` in a user,
-# project or local settings file turns off every hook except a managed one. So
-# config drift, an accidental wipe, or an interrupted session cannot silently
+# project or local settings file turns off every hook except a managed one. Both
+# registrations carry `onFailure: block`, so Claude Code refuses the call when
+# this script crashes, is killed or times out, instead of carrying on without it.
+# So config drift, an accidental wipe, or an interrupted session cannot silently
 # disable the floor. The one lever that disables the guard is an explicit
 # {"enabled":false}, which is what the app writes when guard_privileged_actions
 # is turned off. A fully adversarial agent with shell write access can still
@@ -34,6 +36,7 @@
 #       {"hookSpecificOutput":{"hookEventName":"PreToolUse",
 #         "permissionDecision":"deny"|"ask","permissionDecisionReason":"..."}}
 #     "deny" blocks outright; "ask" forces an interactive human confirmation.
+#   - Any other exit status counts as a failure, which refuses the call.
 #
 # Every vector (MCP call_service_tool, the restart_ha convenience tool, and
 # shell commands via curl / the `ha` CLI) is reduced to canonical
@@ -69,12 +72,13 @@ _API_AUTHORITY='(https?://[^[:space:]]*|supervisor|hassio|172\.30\.32\.2|[$]\{?[
 # quoted as data inside an echo, a grep pattern, a comment, a heredoc body or a
 # doc string is NOT matched (`echo 'run: ha core restart'`, `grep 'ha host
 # reboot' file`). That data-vs-command ambiguity is the main false-positive
-# source for a text matcher; anchoring on a separator removes most of it. The
-# cost is that `ha` reached only through a wrapper (`sudo ha ...`, `sh -c '...'`,
-# `xargs ha ...`) is missed, which this app never needs and the MCP path and
-# deny floor still cover for the direct forms. Global flags may sit between the
-# binary and the command group (`ha --no-progress core stop`), so they are
-# skipped here.
+# source for a text matcher; anchoring on a separator removes most of it.
+# shell_code() below supplies one on every line of a script and after words like
+# `then` or `timeout 60`. The cost is that `ha` reached only through another
+# program (`sh -c '...'`, `xargs ha ...`) is missed, which this app never needs
+# and the MCP path and deny floor still cover for the direct forms. Global flags
+# may sit between the binary and the command group (`ha --no-progress core
+# stop`), so they are skipped here.
 _HA_CLI='(^|[|;&(){}`])[[:space:]]*ha([[:space:]]+--[a-z-]+([= ][^[:space:]]+)?)*[[:space:]]+'
 # The CLI's command groups carry documented cobra aliases, so `ha ha stop`,
 # `ha homeassistant stop`, `ha su restart`, `ha ho reboot` and `ha hassos update`
@@ -95,8 +99,56 @@ command -v jq >/dev/null 2>&1 || exit 0
 # ordinary file edit, and the common case (no privileged action implied) must
 # exit after one or two jq spawns, not after the four policy-file reads below.
 input="$(cat)"
+
+# Guard turned off in the app options: stand down before any step that could
+# fail. A failing hook refuses the call, so without this the option would be no
+# way out of a broken guard. Matches the exact text ha-guard-configure.sh writes;
+# any other spelling is still honoured where the policy is read below.
+policy=""
+{ IFS= read -r policy < "$CONFIG"; } 2>/dev/null
+case "$policy" in '{"enabled":false,'*) exit 0 ;; esac
+
 tool="$(printf '%s' "$input" | jq -r '.tool_name // empty' 2>/dev/null || true)"
 [ -n "$tool" ] || exit 0
+
+# Reduce a shell command to its code, on one line, so that a pattern can tell a
+# command from text that mentions one. Comments, heredoc text and escaped
+# characters are gone. Inside a string, blanks and separators become underscores.
+# Wherever a command can start there is a separator: a newline becomes `;`, and
+# so do words that a command follows, like `then`, `do` or `timeout 60`.
+shell_code() {
+  LC_ALL=C awk -v SQ="'" '
+    heredoc != "" { sub(/^[ \t]+/, ""); if ($0 == heredoc) heredoc = ""; next }
+    {
+      n = length($0)
+      for (i = 1; i <= n; i++) {
+        c = substr($0, i, 1)
+        if (quote != "") {
+          if (c == "\\" && escapes) { i++; continue }
+          if (c == quote) quote = ""
+          else if (index(" ;&|<>(){}`", c)) c = "_"
+        } else if (c == "\\") {
+          i++; continue
+        } else if (c == "\"" || c == SQ) {
+          escapes = (c == "\"" || substr($0, i - 1, 1) == "$"); quote = c
+        } else if (c == "#" && (i == 1 || index(" ;&|()", substr($0, i - 1, 1)))) {
+          break
+        } else if (c == "<" && match(substr($0, i), /^<<<|^<<-?[ \t]*[^ \t<>|;&()0-9$][^ \t<>|;&()]*/)) {
+          c = substr($0, i, RLENGTH); i += RLENGTH - 1
+          if (c != "<<<") {
+            heredoc = c; sub(/^<<-?[ \t]*/, "", heredoc); gsub("[\"\\\\" SQ "]", "", heredoc)
+          }
+        }
+        code = code c
+      }
+      code = code (quote == "" ? " ; " : "_")
+    }
+    END {
+      code = " " code
+      while (gsub(/ (if|then|elif|else|while|until|do|!|time|nohup|sudo|exec|timeout( -[^ ]*)* [0-9.]+[smhd]?) /, " ; ", code)) continue
+      print code
+    }'
+}
 
 # Emit newline-separated canonical action ids implied by a shell command. The
 # patterns only DERIVE the id; whether it is denied/confirmed/allowed is decided
@@ -106,15 +158,21 @@ tool="$(printf '%s' "$input" | jq -r '.tool_name // empty' 2>/dev/null || true)"
 # but deeper obfuscation (variable indirection, base64, an interpreter) is out
 # of scope. The MCP path and the settings deny floor are the hard layers.
 derive_bash_actions() {
-  local cmd out="" seg d s
+  local cmd lines code out="" seg d s
   # Join `\<newline>` continuations and flatten whitespace so a split command
   # cannot slip past the single-line patterns below. Done with bash parameter
   # expansion (portable, no dependence on sed multiline semantics).
-  cmd="$1"
-  cmd="${cmd//$'\\\n'/}"   # drop backslash-newline line continuations
-  cmd="${cmd//$'\r'/ }"
-  cmd="${cmd//$'\t'/ }"
-  cmd="${cmd//$'\n'/ }"    # remaining newlines to spaces
+  lines="$1"
+  lines="${lines//$'\\\n'/}"   # drop backslash-newline line continuations
+  lines="${lines//$'\r'/ }"
+  lines="${lines//$'\t'/ }"
+  # Every pattern sees the command twice, on two lines. The first is all of it,
+  # with newlines as spaces so that a line of heredoc text is not taken for a
+  # command. The second is the code alone. It is what catches `ha core restart`
+  # on the second line of a script, and a write below a comment with an
+  # apostrophe in it, which throws off the pairing of quotes on the first line.
+  code="$(printf '%s' "$lines" | shell_code)"
+  cmd="${lines//$'\n'/ }"$'\n'"$code"
   _m() { printf '%s' "$cmd" | grep -Eiq -- "$1"; }
 
   # Does the line actually make an HTTP request, or invoke the `ha` CLI? The
@@ -217,24 +275,25 @@ hassio.os_update"
   printf '%s\n' "$out"
 }
 
-# Called from derive_bash_actions, whose `cmd`, `out` and `_m` it uses. Derives
+# Called from derive_bash_actions, whose variables and `_m` it uses. Derives
 #   guard.tamper_policy    a write onto ha-guard.json, or onto the managed
 #                          settings that ship in the image
 #   guard.tamper_settings  a write onto a Claude Code settings file: the user
 #                          one (hook registration, permissions.deny floor) or a
 #                          project's (which can hold `disableAllHooks`)
 #
-# Only WRITE shapes are matched (a redirect onto the file, tee, an mv/cp whose
-# DESTINATION is the file, sed -i); reading the same files with cat/grep/jq, or
-# a cp FROM them to a backup, stays allowed. Everything before the verb has to
-# be unquoted text or complete quoted strings, so a write shape mentioned as
-# DATA (`grep "tee .../ha-guard.json" notes.md`, an echo of a restore recipe) is
-# never matched -- the same data-vs-command discipline _HA_CLI applies above.
-# The accepted residual miss is a write nested inside a quoted interpreter
-# string (`bash -c "... > .../ha-guard.json"`), the same trade-off the header
-# documents for wrappers. The mv/cp destination must end the command apart from
-# a redirection, a comment or a separator, so a cp FROM the file to a backup
-# stays a read.
+# Only WRITE shapes are matched (a redirect onto the file, tee, sed -i, an mv/cp
+# whose DESTINATION is the file, or the folder when the source has the file's
+# name); reading the same files with cat/grep/jq, or a cp FROM them to a backup,
+# stays allowed. Everything before the verb has to be unquoted text or complete
+# quoted strings, so a write shape mentioned as DATA (`grep "tee
+# .../ha-guard.json" notes.md`, an echo of a restore recipe) is never matched --
+# the same data-vs-command discipline _HA_CLI applies above. The accepted
+# residual misses are a write nested inside a quoted interpreter string (`bash -c
+# "... > .../ha-guard.json"`), the same trade-off the header documents for
+# wrappers, and rarer tools (install, ln, dd, perl -i). The mv/cp destination
+# must end the command apart from a redirection, a comment or a separator, so a
+# cp FROM the file to a backup stays a read.
 #
 # One file has many spellings: /root/.claude and the /homeassistant/.claudecode
 # it links to, ~/.claude, "$HOME"/.claude, a project's relative .claude. So the
@@ -242,19 +301,22 @@ hassio.os_update"
 # already in that folder, because of a `cd` in this command or an earlier one,
 # the bare file name counts too.
 derive_guard_file_writes() {
+  # Newlines are separators here on the first line, too: a read on the last line
+  # of a script is not the destination of a cp further up.
+  local cmd="${lines//$'\n'/ ; }"$'\n'"$code"
   local q="[\"']*" word='[^[:space:];|&<>]*' str="(\"[^\"]*\"|'[^']*')" dir
   local args="([^|;&\"']|$str)*" end='([^[:alnum:]_.]|$)'
   # Text allowed before a redirect, and before a verb (which also needs a word
   # boundary: `tee`, not `committee`).
   local pre="^([^\"']|$str)*" verb="^(([^\"']|$str)*[^\"'[:alnum:]_])?"
-  local folder="$word\\.claude(code)?$q/+$q"
+  local folder="$word\\.claude(code)?$q/+$q" into="$word\\.claude(code)?$q/*$q" inside=false
 
   dir="$(printf '%s' "$input" | jq -r '.cwd // empty' 2>/dev/null || true)"
   case "$dir" in
-    */.claude | */.claudecode) folder="($folder|$q(\\./)?)" ;;
-    *) _m "$verb(cd|pushd)[[:space:]]+$word\\.claude(code)?$q/*$q([[:space:];|&)]|\$)" \
-         && folder="($folder|$q(\\./)?)" ;;
+    */.claude | */.claudecode) inside=true ;;
+    *) _m "$verb(cd|pushd)[[:space:]]+$into([[:space:];|&)]|\$)" && inside=true ;;
   esac
+  [ "$inside" = true ] && folder="($folder|$q(\\./)?)" && into="($into|\\./?)"
 
   _writes_to() {
     _m "$pre>>?[[:space:]]*$1$end" \
@@ -262,9 +324,15 @@ derive_guard_file_writes() {
     || _m "$verb(mv|cp)[[:space:]][^|;&>]*[[:space:]]$1${q}[[:space:]]*([;&|)#]|[0-9]*[<>]|\$)" \
     || _m "${verb}sed[[:space:]]+(${args}[[:space:]])?(-[a-z]*i|--in-place)${args}[[:space:]]$1$end"
   }
-  _writes_to "(${folder}ha-guard\\.json|$q/etc/claude-code/$word)" && out="$out
+  # `cp /tmp/settings.json ~/.claude/`
+  _copies_into_folder() {
+    _m "$verb(mv|cp)[[:space:]]([^|;&>]*[[:space:]])?($word/)?$q$1${q}[[:space:]]([^|;&>]*[[:space:]])?${into}[[:space:]]*([;&|)#]|[0-9]*[<>]|\$)"
+  }
+  { _writes_to "(${folder}ha-guard\\.json|$q/etc/claude-code/$word)" \
+    || _copies_into_folder 'ha-guard\.json'; } && out="$out
 guard.tamper_policy"
-  _writes_to "${folder}settings(\\.local)?\\.json" && out="$out
+  { _writes_to "${folder}settings(\\.local)?\\.json" \
+    || _copies_into_folder 'settings(\.local)?\.json'; } && out="$out
 guard.tamper_settings"
 }
 

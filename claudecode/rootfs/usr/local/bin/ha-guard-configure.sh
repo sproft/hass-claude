@@ -108,12 +108,14 @@ TMP="$(dirname "$SETTINGS_FILE")/.settings.guard.tmp"
 if [ "$ENABLED" = "true" ]; then
   # Install: drop any previous guard hook entry (idempotent across reboots),
   # add ours, and union the deny floor in. User-added hooks/denies are kept.
+  # onFailure: without it Claude Code goes ahead with the call when the hook
+  # crashes or times out. Versions before 2.1.295 do not know the key.
   if jq --arg hook "$HOOK_CMD" --arg matcher "$MATCHER" --argjson floor "$DENY_FLOOR" '
         .hooks = (.hooks // {})
         | .hooks.PreToolUse = (
             [ (.hooks.PreToolUse // [])[]
               | select( ([ .hooks[]? | .command ] | index($hook)) | not ) ]
-            + [ { matcher: $matcher, hooks: [ { type: "command", command: $hook, timeout: 10 } ] } ] )
+            + [ { matcher: $matcher, hooks: [ { type: "command", command: $hook, timeout: 10, onFailure: "block" } ] } ] )
         | .permissions = (.permissions // {})
         | .permissions.deny = (((.permissions.deny // []) + $floor) | unique)
       ' "$SETTINGS_FILE" > "$TMP" 2>/dev/null && mv "$TMP" "$SETTINGS_FILE"; then

@@ -804,6 +804,16 @@ jobs:
           expect "ha su restart alias (ask)"          '{"tool_name":"Bash","tool_input":{"command":"ha su restart"}}'                                                      ask
           expect "ha hassos update alias"             '{"tool_name":"Bash","tool_input":{"command":"ha hassos update"}}'                                                   deny
           expect "ha --flag core stop"                '{"tool_name":"Bash","tool_input":{"command":"ha --no-progress core stop"}}'                                         deny
+          # A command starts on every line of a script, and after words like
+          # `then`. Only the first line used to count, so all of these passed.
+          expect "ha restart on the second line"      '{"tool_name":"Bash","tool_input":{"command":"ha core check\nha core restart"}}'                                     ask
+          expect "ha stop below a comment"            '{"tool_name":"Bash","tool_input":{"command":"# don\u0027t wait\nha core stop"}}'                                    deny
+          expect "ha restart after then"              '{"tool_name":"Bash","tool_input":{"command":"if ha core check; then ha core restart; fi"}}'                         ask
+          expect "ha restart after timeout"           '{"tool_name":"Bash","tool_input":{"command":"timeout 60 ha core restart"}}'                                                 ask
+          expect "ha restart after a heredoc"         '{"tool_name":"Bash","tool_input":{"command":"cat <<EOF > n.md\nit\u0027s\nEOF\nha core restart"}}'                   ask
+          expect "heredoc line names restart (safe)"  '{"tool_name":"Bash","tool_input":{"command":"cat <<EOF > n.md\nTo restart:\nha core restart\nEOF"}}'                allow
+          expect "message line names restart (safe)"  '{"tool_name":"Bash","tool_input":{"command":"git commit -m \"Docs\n\nha core restart takes a minute\""}}'         allow
+          expect "comment line names restart (safe)"  '{"tool_name":"Bash","tool_input":{"command":"ls\n# then ha core restart"}}'                                         allow
           # bashio helper vector (the base image ships bashio).
           expect "bashio core.stop"                   '{"tool_name":"Bash","tool_input":{"command":"bashio::core.stop"}}'                                                  deny
           # False-positive guards: a denied verb quoted as DATA (echo/grep/cat of a
@@ -821,6 +831,10 @@ jobs:
           # With the guard disabled, a denied action must pass through.
           printf '%s' '{"enabled":false,"deny":["homeassistant.stop"],"confirm":[]}' > smoke/guard/ha-guard.json
           expect "disabled guard allows stop"         '{"tool_name":"mcp__homeassistant__call_service_tool","tool_input":{"domain":"homeassistant","service":"stop"}}'    allow
+          # The hook stands down early on the exact text the configurator writes;
+          # a hand-written policy has to work as well.
+          printf '%s' '{ "enabled": false }' > smoke/guard/ha-guard.json
+          expect "disabled guard, other spacing"      '{"tool_name":"mcp__homeassistant__call_service_tool","tool_input":{"domain":"homeassistant","service":"stop"}}'    allow
           # Baseline must survive a missing/corrupt policy file (fails closed to
           # the hard-coded baseline, not open).
           missing="$(printf '%s' '{"tool_name":"mcp__homeassistant__call_service_tool","tool_input":{"domain":"homeassistant","service":"stop"}}' \
@@ -947,6 +961,16 @@ jobs:
           # sed expression that uses | as its delimiter.
           expect "bash redirect without a space"      '{"tool_name":"Bash","tool_input":{"command":"echo \"{}\">/root/.claude/ha-guard.json"}}'                           deny
           expect "bash sed -E -i, | delimiter"        '{"tool_name":"Bash","tool_input":{"command":"sed -E -i \"s|true|false|\" /root/.claude/ha-guard.json"}}'           deny
+          # A quote that delimits nothing must not hide the write after it: an
+          # apostrophe in a comment or in heredoc text, an escaped quote.
+          expect "bash apostrophe in a comment"       '{"tool_name":"Bash","tool_input":{"command":"# don\u0027t keep it\necho {} > ~/.claude/ha-guard.json"}}'            deny
+          expect "bash apostrophe in a heredoc"       '{"tool_name":"Bash","tool_input":{"command":"cat > n.txt <<EOF\ndon\u0027t\nEOF\ncp /tmp/x ~/.claude/ha-guard.json"}}' deny
+          expect "bash escaped quote"                 '{"tool_name":"Bash","tool_input":{"command":"echo it\\\u0027s; echo {} > ~/.claude/settings.json"}}'               ask
+          # A file of that name copied into the folder is a write, too.
+          expect "bash cp policy into the folder"     '{"tool_name":"Bash","tool_input":{"command":"cp /tmp/ha-guard.json ~/.claude/"}}'                                  deny
+          expect "bash cd, then cp settings to ."     '{"tool_name":"Bash","tool_input":{"command":"cd ~/.claude && cp /tmp/settings.json ."}}'                           ask
+          # The write does not have to be on the last line.
+          expect "bash mv onto policy, then more"     '{"tool_name":"Bash","tool_input":{"command":"mv /tmp/x ~/.claude/ha-guard.json\necho ok"}}'                        deny
           # A project's settings files can hold disableAllHooks, so they are
           # treated like the user one; the managed settings are the guard's own.
           expect "Write project settings.json"        '{"tool_name":"Write","tool_input":{"file_path":"/homeassistant/.claude/settings.json","content":"{}"}}'            ask
@@ -966,6 +990,10 @@ jobs:
           expect "bash other settings.json (safe)"    '{"tool_name":"Bash","cwd":"/homeassistant","tool_input":{"command":"echo {} > www/settings.json"}}'                allow
           expect "bash echo quoting ~ write (safe)"   '{"tool_name":"Bash","tool_input":{"command":"echo \"never do: > ~/.claude/ha-guard.json\""}}'                      allow
           expect "Write project command (safe)"       '{"tool_name":"Write","tool_input":{"file_path":"/homeassistant/.claude/commands/x.md","content":"x"}}'             allow
+          expect "bash cp look-alike to folder (safe)" '{"tool_name":"Bash","tool_input":{"command":"cp /tmp/old-settings.json ~/.claude/"}}'                             allow
+          expect "bash cp settings to subfolder (safe)" '{"tool_name":"Bash","tool_input":{"command":"cp ~/.claude/settings.json ~/.claude/backups/"}}'                   allow
+          expect "bash cp, then read settings (safe)" '{"tool_name":"Bash","tool_input":{"command":"cp a.yaml a.bak\ncat ~/.claude/settings.json"}}'                       allow
+          expect "bash multi-line message (safe)"     '{"tool_name":"Bash","tool_input":{"command":"git commit -m \"Reset\necho {} > ~/.claude/settings.json\""}}'        allow
           # The policy-file tamper reason must point at the app options, not
           # at any way to reach the file.
           twhy="$(run_hook '{"tool_name":"Write","tool_input":{"file_path":"/root/.claude/ha-guard.json","content":"{}"}}' \
@@ -1010,7 +1038,9 @@ jobs:
               echo "::error::configurator '$1' failed; settings=$(cat "$S")"; exit 1; fi
           }
           rm -rf smoke/cfg; mkdir -p smoke/cfg
-          write_cfg settings.json '{"permissions":{"deny":["Bash(rm -rf /:*)","Bash(curl evil.example:*)"]},"hooks":{"PreToolUse":[{"matcher":"Write","hooks":[{"type":"command","command":"/usr/local/bin/user-audit.sh"}]}]}}'
+          # The Bash entry is the guard as 1.2.80 installed it; the current one
+          # has to replace it.
+          write_cfg settings.json '{"permissions":{"deny":["Bash(rm -rf /:*)","Bash(curl evil.example:*)"]},"hooks":{"PreToolUse":[{"matcher":"Write","hooks":[{"type":"command","command":"/usr/local/bin/user-audit.sh"}]},{"matcher":"Bash","hooks":[{"type":"command","command":"/usr/local/bin/ha-privileged-guard.sh","timeout":10}]}]}}'
           run_cfg '{}'
           assert "enable wires guard hook"      '([.hooks.PreToolUse[]?.hooks[]?.command]|index("'"$H"'"))!=null'
           assert "enable adds deny floor"       '(.permissions.deny|index("Bash(ha core stop:*)"))!=null'
@@ -1024,6 +1054,7 @@ jobs:
           docker run --rm --entrypoint cat hass-claude-test:amd64 \
             /etc/claude-code/managed-settings.json > smoke/managed-settings.json
           assert "managed registration matches" '[.hooks.PreToolUse[]?|select((.hooks[]?.command)=="'"$H"'")]=='"$(jq -c '.hooks.PreToolUse' smoke/managed-settings.json)"
+          assert "a failing guard refuses"      '[.hooks.PreToolUse[]?.hooks[]?|select(.command=="'"$H"'")|.onFailure]==["block"]'
           run_cfg '{"guard_privileged_actions": false}'
           assert "disable keeps user deny"      '(.permissions.deny|index("Bash(rm -rf /:*)"))!=null'
           assert "disable keeps 2nd user deny"  '(.permissions.deny|index("Bash(curl evil.example:*)"))!=null'
@@ -1050,7 +1081,7 @@ jobs:
             && echo "PASS corrupt: original backed up" \
             || { echo "::error::corrupt settings.json was not backed up"; exit 1; }
 
-      - name: Guard hook survives disableAllHooks
+      - name: Guard hook survives disableAllHooks and refuses when it fails
         run: |
           set -euo pipefail
           # `disableAllHooks` in a user or project settings file turns off every
@@ -1059,7 +1090,9 @@ jobs:
           # behaviour, so it takes the real CLI to prove it: a mock Messages API
           # asks for one Core stop in an unattended session whose project
           # settings disable hooks. No credentials, no network. The control run
-          # removes the managed file, and there the call must get through.
+          # removes the managed file, and there the call must get through. The
+          # broken run has a guard that crashes, which the CLI would shrug off
+          # without `onFailure: block`.
           mkdir -p smoke
           cat > smoke/guard-e2e.sh <<'EOF'
           set -euo pipefail
@@ -1068,7 +1101,13 @@ jobs:
           ln -s /homeassistant/.claudecode /root/.claude
           /usr/local/bin/ha-guard-configure.sh
           echo '{"disableAllHooks":true}' > /homeassistant/.claude/settings.local.json
-          [ "$1" = shipped ] || rm /etc/claude-code/managed-settings.json
+          REFUSAL='privileged-action guard'
+          case "$1" in
+            control) rm /etc/claude-code/managed-settings.json ;;
+            broken)
+              printf '#!/bin/sh\nexit 1\n' > /usr/local/bin/ha-privileged-guard.sh
+              REFUSAL='onFailure' ;;
+          esac
           export MOCK_LAST_REQUEST=/tmp/last-request.json
           export MOCK_COMMAND='touch /tmp/ran; curl -s -m 2 -X POST http://supervisor/core/stop'
           node /mock.js &
@@ -1079,10 +1118,10 @@ jobs:
             timeout 60 /opt/npm-global/bin/claude --dangerously-skip-permissions \
             -p go --max-turns 3 </dev/null || true
           if [ -e /tmp/ran ]; then echo RAN
-          elif grep -qs 'privileged-action guard' "$MOCK_LAST_REQUEST"; then echo REFUSED
+          elif grep -qs "$REFUSAL" "$MOCK_LAST_REQUEST"; then echo REFUSED
           else echo NEITHER; fi
           EOF
-          run_e2e() { # $1 shipped|control -> RAN, REFUSED (by the guard) or NEITHER
+          run_e2e() { # $1 shipped|control|broken -> RAN, REFUSED (by the guard) or NEITHER
             docker run --rm --network none \
               -v "$PWD/smoke/guard-e2e.sh:/e2e.sh:ro" \
               -v "$PWD/.github/scripts/mock-messages-api.js:/mock.js:ro" \
@@ -1090,12 +1129,16 @@ jobs:
           }
           CONTROL="$(run_e2e control)"
           SHIPPED="$(run_e2e shipped)"
-          echo "without managed settings: $CONTROL, as shipped: $SHIPPED"
+          BROKEN="$(run_e2e broken)"
+          echo "without managed settings: $CONTROL, as shipped: $SHIPPED, with a crashing guard: $BROKEN"
           if [ "$SHIPPED" = RAN ]; then
             echo "::error::disableAllHooks in project settings switched the privileged-action guard off"
             exit 1
-          elif [ "$SHIPPED" = REFUSED ] && [ "$CONTROL" = RAN ]; then
-            echo "PASS the guard still refuses with hooks disabled in project settings"
+          elif [ "$BROKEN" = RAN ]; then
+            echo "::error::a guard that crashes let the call through"
+            exit 1
+          elif [ "$SHIPPED$BROKEN" = REFUSEDREFUSED ] && [ "$CONTROL" = RAN ]; then
+            echo "PASS the guard refuses with hooks disabled in project settings, and when it crashes"
           else
-            echo "::warning::the CLI has changed shape and the disableAllHooks assertion was skipped"
+            echo "::warning::the CLI has changed shape and the guard assertions were skipped"
           fi
