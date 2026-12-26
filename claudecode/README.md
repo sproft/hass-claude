@@ -57,6 +57,8 @@ Then it prints a long login URL. This is the step people most often get stuck on
 3. Sign in and **copy the code** it gives you.
 4. Click back on the terminal and **paste it**. Normal `Ctrl+V` works by default.
 
+**If Claude then offers to make auto mode your default, choose "No, keep manual mode" for now**, so that it asks before it changes anything. Yes is already selected, so move down with the arrow key first. [Working safely](#working-safely) explains the difference.
+
 Your credentials are saved, so this is a one-time step. They live inside your configuration folder, which means **they are included in your Home Assistant backups**. Treat a backup as containing your Claude login.
 
 A free Claude account will not work here. Sign-in appears to succeed and then Claude refuses to answer, which looks like a bug but is a plan limit.
@@ -107,6 +109,8 @@ Claude is genuinely useful on a live system, which is exactly why a few habits a
 **Take a backup before any big change.** Settings → System → Backups. This is the difference between an annoying evening and a lost one.
 
 **Read what it proposes before approving.** Claude explains its changes. Skim them. It is right most of the time, not all of the time.
+
+**Keep Claude asking until you trust it.** The app starts Claude in manual mode, where it asks before it changes a file or runs a command that could change something. Claude Code also has an auto mode, which edits files and runs most commands without asking, and stops only what its own safety check finds risky. To switch, type `/config` and change **Default permission mode**. The app keeps whatever you choose.
 
 **Check your config before restarting.** Ask Claude to run a config check, or use Developer Tools → YAML → Check configuration. A restart with broken YAML is how Home Assistant fails to come back.
 
@@ -209,7 +213,7 @@ Be clear about what that removes. The permission prompts are the layer that asks
 
 While `unattended_mode` is on, guard actions on the confirm list are refused instead of prompted, with an explanation Claude can relay, because nobody is present to answer. A refusal is fast and visible; a prompt with no one at the keyboard would hang an interactive run, and fail a `claude -p` one. Edits to Claude Code's settings files, yours or a project's, follow the same rule. Deny-tier actions are unchanged. Turn the option off and the confirm tier goes back to prompting on the next start.
 
-Two more mechanical notes. If you had set a custom `permissions.defaultMode` yourself (for example `acceptEdits`), turning `unattended_mode` on replaces it with a logged warning, and turning it off restores your previous value; with no previous value the key is simply removed, including one you (or an older version of this app) had set by hand, so re-enable `unattended_mode` if that is how you got it there. And if a future Claude Code release stops honouring `IS_SANDBOX`, the boot detects that, leaves the normal prompting mode in place and says so loudly in the log, instead of writing a setting that would make the CLI refuse to launch as root on every restart.
+Two more mechanical notes. If you had picked a permission mode yourself (for example `acceptEdits`), turning `unattended_mode` on replaces it with a logged warning, and turning it off restores it. With nothing to restore, Claude goes back to asking first. That also replaces a `bypassPermissions` you (or an older version of this app) had set by hand, so re-enable `unattended_mode` if that is how you got it there. And if a future Claude Code release stops honouring `IS_SANDBOX`, the boot detects that, leaves the normal prompting mode in place and says so loudly in the log, instead of writing a setting that would make the CLI refuse to launch as root on every restart.
 
 ---
 

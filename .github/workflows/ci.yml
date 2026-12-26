@@ -290,6 +290,11 @@ jobs:
             smoke/homeassistant/.claudecode/settings.json >/dev/null
           jq -e '((.permissions.deny // []) | index("Bash(ha host reboot:*)")) != null' \
             smoke/homeassistant/.claudecode/settings.json >/dev/null
+          # With no permission mode set, the CLI starts in auto mode and edits
+          # files without asking, so the boot has to fill in the mode that asks.
+          jq -e '.permissions.defaultMode == "default"' \
+            smoke/homeassistant/.claudecode/settings.json >/dev/null \
+            || { echo "::error::the boot left no permissions.defaultMode, so Claude would edit files without asking"; exit 1; }
           # Regression guard for #15/#16: the web terminal opens a login shell,
           # and /etc/profile on the Alpine base resets PATH. `claude` must still
           # resolve on PATH in a real login shell, not just exist on disk.
@@ -514,9 +519,10 @@ jobs:
             smoke/boot-unattended-off.log
           # IS_SANDBOX must NOT be exported when the option is off.
           grep -qx 'IS_SANDBOX=unset' smoke/boot-unattended-off.log
-          jq -e '(.permissions | has("defaultMode")) | not' \
+          # Nothing to restore here, so the mode that asks takes its place.
+          jq -e '.permissions.defaultMode == "default"' \
             smoke/ha-unattended-off/.claudecode/settings.json >/dev/null \
-            || { echo "::error::stale permissions.defaultMode was not pruned when unattended_mode is off"; exit 1; }
+            || { echo "::error::stale bypassPermissions was not replaced by the mode that asks when unattended_mode is off"; exit 1; }
           # The prune must not touch unrelated permission rules.
           jq -e '(.permissions.allow // []) | index("Read(/homeassistant/**)") != null' \
             smoke/ha-unattended-off/.claudecode/settings.json >/dev/null \
@@ -525,46 +531,49 @@ jobs:
             || { echo "::error::ha-guard.json should carry unattended:false when the option is off"; exit 1; }
 
           # Case 3: a hand-set defaultMode survives an on/off round trip. On
-          # replaces acceptEdits with bypassPermissions, warns, and remembers
-          # the old value in a sidecar; off restores it and deletes the sidecar.
-          mkdir -p smoke/data-roundtrip smoke/ha-roundtrip/.claudecode
-          sed 's/"unattended_mode": false/"unattended_mode": true/' \
-            smoke/data-unattended-off/options.json > smoke/data-roundtrip/options.json
-          cat > smoke/ha-roundtrip/.claudecode/settings.json <<'EOF'
-          {"permissions":{"defaultMode":"acceptEdits"}}
-          EOF
-          docker run --rm \
-            -v "$PWD/smoke/data-roundtrip:/data:rw" \
-            -v "$PWD/smoke/ha-roundtrip:/homeassistant:rw" \
-            -v "$PWD/smoke/boot-sandboxprobe.sh:/usr/local/bin/boot-smoke.sh:ro" \
-            --entrypoint /bin/bash \
-            hass-claude-test:amd64 \
-            /usr/local/bin/boot-smoke.sh 2>&1 | tee smoke/boot-roundtrip-on.log
-          grep -q '\[WARN\] Unattended mode replaced your permissions.defaultMode: acceptEdits' \
-            smoke/boot-roundtrip-on.log
-          jq -e '.permissions.defaultMode == "bypassPermissions"' \
-            smoke/ha-roundtrip/.claudecode/settings.json >/dev/null \
-            || { echo "::error::round trip: on did not set bypassPermissions over acceptEdits"; exit 1; }
-          [ "$(cat smoke/ha-roundtrip/.claudecode/.defaultmode-before-unattended)" = "acceptEdits" ] \
-            || { echo "::error::round trip: sidecar does not hold the displaced defaultMode"; exit 1; }
-          sed 's/"unattended_mode": true/"unattended_mode": false/' \
-            smoke/data-roundtrip/options.json > smoke/data-roundtrip/options.json.new
-          mv smoke/data-roundtrip/options.json.new smoke/data-roundtrip/options.json
-          docker run --rm \
-            -v "$PWD/smoke/data-roundtrip:/data:rw" \
-            -v "$PWD/smoke/ha-roundtrip:/homeassistant:rw" \
-            -v "$PWD/smoke/boot-sandboxprobe.sh:/usr/local/bin/boot-smoke.sh:ro" \
-            --entrypoint /bin/bash \
-            hass-claude-test:amd64 \
-            /usr/local/bin/boot-smoke.sh 2>&1 | tee smoke/boot-roundtrip-off.log
-          grep -q '\[INFO\] Unattended mode off: restored your previous permissions.defaultMode: acceptEdits' \
-            smoke/boot-roundtrip-off.log
-          jq -e '.permissions.defaultMode == "acceptEdits"' \
-            smoke/ha-roundtrip/.claudecode/settings.json >/dev/null \
-            || { echo "::error::round trip: off did not restore the displaced defaultMode"; exit 1; }
-          if [ -e smoke/ha-roundtrip/.claudecode/.defaultmode-before-unattended ]; then
-            echo "::error::round trip: sidecar was not removed after the restore"; exit 1
-          fi
+          # replaces it with bypassPermissions, warns, and remembers the old
+          # value in a sidecar; off restores it and deletes the sidecar. `auto`
+          # covers two more things: it used to be dropped, and a mode the user
+          # picked must not be replaced by the one the boot fills in.
+          for MODE in acceptEdits auto; do
+            D=smoke/data-roundtrip-$MODE H=smoke/ha-roundtrip-$MODE
+            mkdir -p "$D" "$H/.claudecode"
+            sed 's/"unattended_mode": false/"unattended_mode": true/' \
+              smoke/data-unattended-off/options.json > "$D/options.json"
+            echo "{\"permissions\":{\"defaultMode\":\"$MODE\"}}" > "$H/.claudecode/settings.json"
+            docker run --rm \
+              -v "$PWD/$D:/data:rw" \
+              -v "$PWD/$H:/homeassistant:rw" \
+              -v "$PWD/smoke/boot-sandboxprobe.sh:/usr/local/bin/boot-smoke.sh:ro" \
+              --entrypoint /bin/bash \
+              hass-claude-test:amd64 \
+              /usr/local/bin/boot-smoke.sh 2>&1 | tee smoke/boot-roundtrip-on.log
+            grep -q "\[WARN\] Unattended mode replaced your permissions.defaultMode: $MODE" \
+              smoke/boot-roundtrip-on.log
+            jq -e '.permissions.defaultMode == "bypassPermissions"' \
+              "$H/.claudecode/settings.json" >/dev/null \
+              || { echo "::error::round trip: on did not set bypassPermissions over $MODE"; exit 1; }
+            [ "$(cat "$H/.claudecode/.defaultmode-before-unattended")" = "$MODE" ] \
+              || { echo "::error::round trip: sidecar does not hold the displaced defaultMode"; exit 1; }
+            sed 's/"unattended_mode": true/"unattended_mode": false/' \
+              "$D/options.json" > "$D/options.json.new"
+            mv "$D/options.json.new" "$D/options.json"
+            docker run --rm \
+              -v "$PWD/$D:/data:rw" \
+              -v "$PWD/$H:/homeassistant:rw" \
+              -v "$PWD/smoke/boot-sandboxprobe.sh:/usr/local/bin/boot-smoke.sh:ro" \
+              --entrypoint /bin/bash \
+              hass-claude-test:amd64 \
+              /usr/local/bin/boot-smoke.sh 2>&1 | tee smoke/boot-roundtrip-off.log
+            grep -q "\[INFO\] Unattended mode off: restored your previous permissions.defaultMode: $MODE" \
+              smoke/boot-roundtrip-off.log
+            jq -e --arg m "$MODE" '.permissions.defaultMode == $m' \
+              "$H/.claudecode/settings.json" >/dev/null \
+              || { echo "::error::round trip: off did not restore the displaced defaultMode $MODE"; exit 1; }
+            if [ -e "$H/.claudecode/.defaultmode-before-unattended" ]; then
+              echo "::error::round trip: sidecar was not removed after the restore"; exit 1
+            fi
+          done
 
           # Case 4: a malformed settings.json no longer costs the whole boot
           # its defaultMode (the old ordering wrote defaultMode BEFORE the only
@@ -1142,3 +1151,67 @@ jobs:
           else
             echo "::warning::the CLI has changed shape and the guard assertions were skipped"
           fi
+
+      - name: Claude asks before it edits a file
+        run: |
+          set -euo pipefail
+          # The README promises that nothing is written without an approval, but
+          # the CLI decides what an unset permission mode means, and it has gone
+          # from asking to auto mode once already. So take the settings a default
+          # boot leaves behind, let a mock Messages API ask for one file write in
+          # an interactive session, and see what comes first, the question or the
+          # file. The control run takes the mode out again, which shows what this
+          # CLI does without it.
+          mkdir -p smoke
+          python3 .github/scripts/extract-boot-script.py > smoke/boot-real.sh
+          sed -E 's|exec ttyd .*$|true|' smoke/boot-real.sh > smoke/boot-ask.sh
+          cat > smoke/ask-e2e.sh <<'EOF'
+          set -eu
+          mkdir -p /data
+          echo '{}' > /data/options.json
+          bash /boot.sh >/dev/null 2>&1
+          edit() { jq "$2" "$1" > /tmp/edit; cat /tmp/edit > "$1"; }
+          [ "$1" = shipped ] || edit /root/.claude/settings.json 'del(.permissions.defaultMode)'
+          # Answer the first-run questions up front, they need a person.
+          edit /root/.claude.json '. + {hasCompletedOnboarding: true, theme: "dark",
+            customApiKeyResponses: {approved: ["mock"]},
+            projects: {"/homeassistant": {hasTrustDialogAccepted: true}}}'
+          export MOCK_LAST_REQUEST=/tmp/last-request.json MOCK_TOOL=Write
+          export MOCK_INPUT='{"file_path":"/homeassistant/new.yaml","content":"x"}'
+          node /mock.js &
+          curl -s -o /dev/null --retry 5 --retry-connrefused http://127.0.0.1:4010/
+          export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
+          export ANTHROPIC_BASE_URL=http://127.0.0.1:4010 ANTHROPIC_API_KEY=mock
+          cd /homeassistant
+          tmux new-session -d -x 120 -y 50 /opt/npm-global/bin/claude
+          for _ in $(seq 60); do
+            sleep 1
+            if tmux capture-pane -p | grep -q '❯'; then break; fi
+          done
+          # The CLI can open with an offer to make auto mode the default. Escape
+          # declines it, and does nothing on an empty prompt.
+          sleep 2; tmux send-keys Escape; sleep 1
+          tmux send-keys go; sleep 1; tmux send-keys Enter
+          for _ in $(seq 30); do
+            sleep 1
+            if [ -e new.yaml ]; then echo WROTE; exit; fi
+            if tmux capture-pane -p | grep -q 'Do you want to'; then echo ASKED; exit; fi
+          done
+          tmux capture-pane -p >&2
+          echo NEITHER
+          EOF
+          run_ask() { # $1 shipped|control -> ASKED, WROTE or NEITHER
+            docker run --rm --network none \
+              -v "$PWD/smoke/boot-ask.sh:/boot.sh:ro" \
+              -v "$PWD/smoke/ask-e2e.sh:/e2e.sh:ro" \
+              -v "$PWD/.github/scripts/mock-messages-api.js:/mock.js:ro" \
+              --entrypoint /bin/bash hass-claude-test:amd64 /e2e.sh "$1" | tail -1
+          }
+          CONTROL="$(run_ask control)"
+          SHIPPED="$(run_ask shipped)"
+          echo "without a permission mode: $CONTROL, as shipped: $SHIPPED"
+          case "$SHIPPED" in
+            ASKED) echo "PASS Claude asks before it writes a file" ;;
+            WROTE) echo "::error::with default options Claude writes files without asking"; exit 1 ;;
+            *) echo "::warning::the CLI has changed shape and the approval assertion was skipped" ;;
+          esac
