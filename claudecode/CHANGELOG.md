@@ -2,6 +2,36 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.2.85] - 2026-12-27
+
+### Fixed
+- **Claude edited files without asking.** Newer Claude Code versions start in auto mode when no permission mode is set, and auto mode edits files in your configuration folder without a prompt. The README promises the opposite. The app now fills in `permissions.defaultMode: default`, the mode that asks first, when none is set. A mode you picked yourself stays as it is.
+- **`unattended_mode` dropped some permission modes.** Turning it off only brought back `default`, `acceptEdits` or `plan`, although the log promised to restore whatever was set. `manual`, `dontAsk` and `auto` are now restored too.
+- **The guard missed `ha` commands that were not on the first line.** In a command of several lines, such as `ha core check` followed by `ha core restart`, only the first one was recognised. A restart of Home Assistant or the Supervisor further down went past the guard, and with `unattended_mode` on it simply ran. Stopping Core, rebooting or shutting down the host and updating the OS were still refused there, by the separate `permissions.deny` list. The same happened after words like `then`, `do` or `timeout 60`. The guard now reads a script line by line, and still ignores comments, heredoc text and strings that only mention such a command.
+- **The guard missed `ha` with its path or a variable in front.** `/usr/local/bin/ha core restart` and `SUPERVISOR_TOKEN=... ha core restart` went past it, and with `unattended_mode` on the restart simply ran. Stopping Core or rebooting the host that way was still refused, by the `permissions.deny` list.
+- **The guard missed other names of the same commands.** The `ha` CLI takes `ha host restart` for `ha host reboot`, `ha host sh` for `ha host shutdown`, `ha os upgrade` for `ha os update` and `ha core reboot` for `ha core restart`. The guard and the `permissions.deny` list only knew the main names, so with `unattended_mode` on such a command simply ran. The same went for an option in the middle, as in `ha host --raw-json reboot`. The guard now knows every name, with or without options, and the deny list has all names of the blocked commands.
+- **A long command with an umlaut or a degree sign in it could go unchecked.** One such character near the end was enough: a 60 KB command then took the guard 8 to 10 seconds on a fast desktop, and a 25 KB one 24 seconds at an eighth of that speed. The guard has 10 seconds, and after that Claude Code ran the command without it. Commands of that size now take well under a second.
+- **A settings file could switch the privileged-action guard off.** `disableAllHooks: true` in a user or project Claude Code settings file turns off every hook, the guard's included. All that remained was the short `permissions.deny` floor for the `ha` CLI, so service calls and `curl` requests to stop Home Assistant or reboot the host were no longer checked, while the boot log still said the guard was active. Deleting the user `settings.json` removed the guard too, floor included, until the next start. With `unattended_mode` on, Claude could do either without a prompt. The image now registers the guard a second time in Claude Code's managed settings (`/etc/claude-code/managed-settings.json`), which `disableAllHooks` in any other file cannot reach. The file is part of the image and not of the persistent config folder, so nothing has to be migrated or pruned later. Claude Code runs the hook once per call even though it is registered twice.
+- **The guard only recognised shell writes to its own files when the path was spelled in full.** `echo '{"enabled":false}' > ~/.claude/ha-guard.json` went through unchecked and switched the guard off for the rest of the session. `~`, `$HOME`, relative paths, and the bare file name once the shell is in the folder are now recognised. So are write forms that slipped past even with the full path: a redirect with no space before it, `sed -i` with another flag in front, a `sed` expression that uses `|` as its delimiter, a file of the same name copied into the folder (`cp /tmp/ha-guard.json ~/.claude/`), and any write that comes after a stray quote, such as an apostrophe in a comment or in heredoc text.
+- **A guard that failed let the call through.** Claude Code carries on with a command when a hook crashes, is killed or times out. The guard is now registered with `onFailure: block`, so the command is refused instead. Turning `guard_privileged_actions` off still works in that case. This needs Claude Code 2.1.295 or newer; on older versions nothing changes.
+- **A failure inside the guard could look like a harmless command.** The guard gets its answers from `jq`, `grep` and `awk`. When one of them was killed, for example because memory ran out, the guard could take that for "nothing found" and let the call through. It now refuses the call and tells Claude why, on older Claude Code versions as well.
+
+### Changed
+- If you have been using auto mode without choosing it, Claude asks again after this update. Claude Code offers once to make auto mode your default. You can also pick it with `/config` under **Default permission mode**.
+- Editing a project's `.claude/settings.json` or `.claude/settings.local.json` now works like editing the user `settings.json`: Claude asks first, and the edit is refused while `unattended_mode` is on. Writes to the managed settings file are always refused.
+- Claude Code's `/status` now lists `Enterprise managed settings (file)`. That is the guard's file, not an organization. `guard_privileged_actions: false` still turns the guard off.
+
+### Notes
+- If your claude.ai organization delivers managed settings of its own, Claude Code uses those and ignores the file in the image. The guard then depends on its registration in the user `settings.json`, as it did before this release.
+
+### CI
+- A new step runs the real CLI against a mock API, in unattended mode, with hooks disabled in the project settings, and checks that a Core stop is still refused. A control run without the managed file checks that the same call gets through there, and a third run checks that a crashing guard refuses the call.
+- A new step starts the real CLI interactively with the settings a default boot leaves behind and checks that it asks before it writes a file, so the next change of Claude Code's default does not go unnoticed.
+- A new step asks the `ha` CLI in the image for every name of the commands the guard watches. It checks that the guard recognises them all and that the deny list has the blocked ones.
+- A new step kills the programs the guard calls, one call at a time, and checks that the guard refuses or asks every time.
+- The guard hook step covers commands on several lines, `ha` with a path or a variable in front, other names of a command, the new path spellings and write forms, project settings files and the managed settings, along with the reads, backups and quoted mentions that must stay allowed. Commands of 200 KB and more have to be decided within the guard's 10 seconds. The configurator step checks that both registrations are identical.
+- The `unattended_mode` step also takes `auto` through an on/off round trip.
+
 ## [1.2.84] - 2026-08-24
 
 ### Added

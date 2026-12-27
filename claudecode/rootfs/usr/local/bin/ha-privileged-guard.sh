@@ -16,13 +16,18 @@
 # hard-coded HERE, in a script that lives on the read-only /usr/local tree
 # (AppArmor: /usr/local/** is ixr). The writable policy file can only ADD to the
 # baseline, never remove from it, and if that file is missing or corrupt the
-# hook fails CLOSED to the baseline rather than open. So config drift, an
-# accidental wipe, or an interrupted session cannot silently disable the floor.
-# The one lever that disables the guard is an explicit {"enabled":false}, which
-# is what the app writes when guard_privileged_actions is turned off. A fully
-# adversarial agent with shell write access can still tamper with its own
-# settings; this is a strong safety net against mistakes and drift, not a
-# sandbox against deliberate self-sabotage.
+# hook fails CLOSED to the baseline rather than open. The hook is registered
+# from the managed settings baked into the image
+# (/etc/claude-code/managed-settings.json), because `disableAllHooks` in a user,
+# project or local settings file turns off every hook except a managed one. Both
+# registrations carry `onFailure: block`, so Claude Code refuses the call when
+# this script crashes, is killed or times out, instead of carrying on without it.
+# So config drift, an accidental wipe, or an interrupted session cannot silently
+# disable the floor. The one lever that disables the guard is an explicit
+# {"enabled":false}, which is what the app writes when guard_privileged_actions
+# is turned off. A fully adversarial agent with shell write access can still
+# tamper with its own settings; this is a strong safety net against mistakes and
+# drift, not a sandbox against deliberate self-sabotage.
 #
 # Contract (Claude Code PreToolUse hook):
 #   - Full tool call arrives as JSON on stdin: {tool_name, tool_input, ...}.
@@ -31,12 +36,19 @@
 #       {"hookSpecificOutput":{"hookEventName":"PreToolUse",
 #         "permissionDecision":"deny"|"ask","permissionDecisionReason":"..."}}
 #     "deny" blocks outright; "ask" forces an interactive human confirmation.
+#   - Exit 2 refuses the call and shows stderr to Claude. That is what die() does
+#     when a program this script needs fails. Any other status is a crash.
 #
 # Every vector (MCP call_service_tool, the restart_ha convenience tool, and
 # shell commands via curl / the `ha` CLI) is reduced to canonical
 # "domain.service" ids, then looked up in the effective lists.
 
 set -u
+
+# Every pattern below is ASCII. In the UTF-8 locale of the image, a single umlaut
+# or degree sign makes bash so slow at replacing the newlines in front of it that
+# a long command takes this hook past its limit of 10 seconds.
+export LC_ALL=C
 
 CONFIG="${HA_GUARD_CONFIG:-/root/.claude/ha-guard.json}"
 
@@ -47,9 +59,10 @@ CONFIG="${HA_GUARD_CONFIG:-/root/.claude/ha-guard.json}"
 # config.yaml): they are derived when a tool call writes onto the guard's own
 # files, so the header's "mistakes and drift" promise holds under
 # bypassPermissions too, where no ordinary permission prompt would catch an
-# unintended write. tamper_policy (the guard's policy file) is deny-tier;
-# tamper_settings (the settings file carrying the hook + deny floor) is
-# confirm-tier so an attended "add a permission rule for me" flow still works.
+# unintended write. tamper_policy (the guard's policy file and its managed
+# settings) is deny-tier; tamper_settings (a Claude Code settings file, the
+# user's or a project's) is confirm-tier so an attended "add a permission rule
+# for me" flow still works.
 BUILTIN_DENY="homeassistant.stop supervisor.core_stop supervisor.watchdog_disable hassio.host_reboot hassio.host_shutdown hassio.os_update guard.tamper_policy"
 BUILTIN_CONFIRM="homeassistant.restart hassio.supervisor_restart guard.tamper_settings"
 
@@ -59,40 +72,109 @@ BUILTIN_CONFIRM="homeassistant.restart hassio.supervisor_restart guard.tamper_se
 # address on the add-on network; and a shell variable holding the base URL.
 _API_AUTHORITY='(https?://[^[:space:]]*|supervisor|hassio|172\.30\.32\.2|[$]\{?[a-z_][a-z0-9_]*\}?)'
 
+# Global options of the `ha` CLI. They can stand on either side of the command
+# group (`ha --no-progress core stop`, `ha core --no-progress stop`).
+_HA_OPTIONS='([[:space:]]+--[a-z-]+([= ][^[:space:]]+)?)*'
+
 # Invocation of the `ha` CLI, up to but not including its command group. The
 # `ha` must sit at a command position -- the start of the command, or right
 # after a shell separator (; & | ( ) { } or a backtick) -- so the same verb
 # quoted as data inside an echo, a grep pattern, a comment, a heredoc body or a
 # doc string is NOT matched (`echo 'run: ha core restart'`, `grep 'ha host
 # reboot' file`). That data-vs-command ambiguity is the main false-positive
-# source for a text matcher; anchoring on a separator removes most of it. The
-# cost is that `ha` reached only through a wrapper (`sudo ha ...`, `sh -c '...'`,
-# `xargs ha ...`) is missed, which this app never needs and the MCP path and
-# deny floor still cover for the direct forms. Global flags may sit between the
-# binary and the command group (`ha --no-progress core stop`), so they are
-# skipped here.
-_HA_CLI='(^|[|;&(){}`])[[:space:]]*ha([[:space:]]+--[a-z-]+([= ][^[:space:]]+)?)*[[:space:]]+'
+# source for a text matcher; anchoring on a separator removes most of it.
+# shell_code() below supplies one on every line of a script and after words like
+# `then` or `timeout 60`. The cost is that `ha` reached only through another
+# program (`sh -c '...'`, `xargs ha ...`) is missed, which this app never needs
+# and the MCP path and deny floor still cover for the direct forms. Skipped here
+# are global options and, in front of the binary, variable assignments and its
+# path (`SUPERVISOR_TOKEN=$T /usr/local/bin/ha core stop`).
+_HA_CLI='(^|[|;&(){}`])[[:space:]]*([a-z_][a-z0-9_]*=[^[:space:]]*[[:space:]]+)*([^[:space:]|;&(){}<>=]*/)?ha'"$_HA_OPTIONS"'[[:space:]]+'
 # The CLI's command groups carry documented cobra aliases, so `ha ha stop`,
 # `ha homeassistant stop`, `ha su restart`, `ha ho reboot` and `ha hassos update`
-# are all real spellings of the same operations. Matching only the canonical
-# name left every alias unguarded, including past the settings deny floor.
+# are all real spellings of the same operations. The commands have aliases as
+# well: `ha host restart` reboots the machine, `ha os upgrade` updates the OS.
+# Matching only the canonical names left every alias unguarded, including past
+# the settings deny floor (DENY_FLOOR in ha-guard-configure.sh), which has to
+# list the same names. CI asks the `ha` program for all of them and tries both.
 _HA_CORE='(core|homeassistant|home-assistant|ha)'
 _HA_HOST='(host|ho)'
 _HA_SUPERVISOR='(supervisor|super|su)'
 _HA_OS='(os|hassos)'
 
-# jq parses the hook payload. If it is somehow unavailable we cannot read the
-# arguments to make a decision, so defer (the settings-level permissions.deny
-# floor still covers the worst shell commands). jq is a hard image dependency.
-command -v jq >/dev/null 2>&1 || exit 0
+# A program this script needs failed: it was killed, most likely for lack of
+# memory, it did not start, or it is jq and cannot parse the call (older Claude
+# Code versions pass on half an emoji as it is). What the call would do is then
+# unknown, so refuse it. In a subshell this only ends the subshell, hence the
+# `|| exit` after each $(...) that can get here.
+die() {
+  echo "The Home Assistant privileged-action guard could not check this call, because a program it needs failed. The system may be out of memory, or the call may contain a broken Unicode character. The call was refused and nothing has run. Try it once more. If it is refused again, tell the user and suggest that they restart this app." >&2
+  exit 2
+}
+# $1 is the exit status of a program that answers with 0 for yes and 1 for no.
+answer() { [ "$1" -le 1 ] || die; return "$1"; }
+# $1 is the exit status of a program that may fail, but must have run: 126 and
+# 127 mean that it did not start, anything higher that it was killed.
+ran() { [ "$1" -lt 126 ] || die; }
+
+# One field of the tool call, empty if the call does not have it.
+field() { printf '%s' "$input" | jq -r "$1 // empty" 2>/dev/null || die; }
 
 # Read the tool call FIRST and derive its action ids before touching the policy
 # file: with Write/Edit on the hook matcher this script now runs on every
 # ordinary file edit, and the common case (no privileged action implied) must
 # exit after one or two jq spawns, not after the four policy-file reads below.
 input="$(cat)"
-tool="$(printf '%s' "$input" | jq -r '.tool_name // empty' 2>/dev/null || true)"
-[ -n "$tool" ] || exit 0
+
+# Guard turned off in the app options: stand down before any step that could
+# fail. A failing hook refuses the call, so without this the option would be no
+# way out of a broken guard. Matches the exact text ha-guard-configure.sh writes;
+# any other spelling is still honoured where the policy is read below.
+policy=""
+{ IFS= read -r policy < "$CONFIG"; } 2>/dev/null
+case "$policy" in '{"enabled":false,'*) exit 0 ;; esac
+
+tool="$(field .tool_name)" || exit
+[ -n "$tool" ] || die   # every call has a name, so this one did not arrive
+
+# Reduce a shell command to its code, on one line, so that a pattern can tell a
+# command from text that mentions one. Comments, heredoc text and escaped
+# characters are gone. Inside a string, blanks and separators become underscores.
+# Wherever a command can start there is a separator: a newline becomes `;`, and
+# so do words that a command follows, like `then`, `do` or `timeout 60`.
+shell_code() {
+  awk -v SQ="'" '
+    heredoc != "" { sub(/^[ \t]+/, ""); if ($0 == heredoc) heredoc = ""; next }
+    {
+      n = length($0)
+      for (i = 1; i <= n; i++) {
+        c = substr($0, i, 1)
+        if (quote != "") {
+          if (c == "\\" && escapes) { i++; continue }
+          if (c == quote) quote = ""
+          else if (index(" ;&|<>(){}`", c)) c = "_"
+        } else if (c == "\\") {
+          i++; continue
+        } else if (c == "\"" || c == SQ) {
+          escapes = (c == "\"" || substr($0, i - 1, 1) == "$"); quote = c
+        } else if (c == "#" && (i == 1 || index(" ;&|()", substr($0, i - 1, 1)))) {
+          break
+        } else if (substr($0, i, 2) == "<<" && match(substr($0, i), /^<<<|^<<-?[ \t]*[^ \t<>|;&()0-9$][^ \t<>|;&()]*/)) {
+          c = substr($0, i, RLENGTH); i += RLENGTH - 1
+          if (c != "<<<") {
+            heredoc = c; sub(/^<<-?[ \t]*/, "", heredoc); gsub("[\"\\\\" SQ "]", "", heredoc)
+          }
+        }
+        code = code c
+      }
+      code = code (quote == "" ? " ; " : "_")
+    }
+    END {
+      code = " " code
+      while (gsub(/ (if|then|elif|else|while|until|do|!|time|nohup|sudo|exec|timeout( -[^ ]*)* [0-9.]+[smhd]?) /, " ; ", code)) continue
+      print code
+    }'
+}
 
 # Emit newline-separated canonical action ids implied by a shell command. The
 # patterns only DERIVE the id; whether it is denied/confirmed/allowed is decided
@@ -102,16 +184,22 @@ tool="$(printf '%s' "$input" | jq -r '.tool_name // empty' 2>/dev/null || true)"
 # but deeper obfuscation (variable indirection, base64, an interpreter) is out
 # of scope. The MCP path and the settings deny floor are the hard layers.
 derive_bash_actions() {
-  local cmd out="" seg d s
+  local cmd lines code out="" segs seg d s
   # Join `\<newline>` continuations and flatten whitespace so a split command
   # cannot slip past the single-line patterns below. Done with bash parameter
   # expansion (portable, no dependence on sed multiline semantics).
-  cmd="$1"
-  cmd="${cmd//$'\\\n'/}"   # drop backslash-newline line continuations
-  cmd="${cmd//$'\r'/ }"
-  cmd="${cmd//$'\t'/ }"
-  cmd="${cmd//$'\n'/ }"    # remaining newlines to spaces
-  _m() { printf '%s' "$cmd" | grep -Eiq -- "$1"; }
+  lines="$1"
+  lines="${lines//$'\\\n'/}"   # drop backslash-newline line continuations
+  lines="${lines//$'\r'/ }"
+  lines="${lines//$'\t'/ }"
+  # Every pattern sees the command twice, on two lines. The first is all of it,
+  # with newlines as spaces so that a line of heredoc text is not taken for a
+  # command. The second is the code alone. It is what catches `ha core restart`
+  # on the second line of a script, and a write below a comment with an
+  # apostrophe in it, which throws off the pairing of quotes on the first line.
+  code="$(printf '%s' "$lines" | shell_code)" || die
+  cmd="${lines//$'\n'/ }"$'\n'"$code"
+  _m() { printf '%s' "$cmd" | grep -Eiq -- "$1"; answer $?; }
 
   # Does the line actually make an HTTP request, or invoke the `ha` CLI? The
   # path- and body-shaped patterns below (a REST /services/ segment, a Supervisor
@@ -137,6 +225,10 @@ derive_bash_actions() {
   # config mount and working directory) is never read as a Supervisor call.
   _api() { [ "$has_http" = true ] && _m "$_API_AUTHORITY$1"'([^[:alnum:]_.-]|$)'; }
 
+  # A command of the `ha` CLI. $1 is its group, $2 the command, both with all
+  # their names.
+  _ha() { _m "$_HA_CLI$1${_HA_OPTIONS}[[:space:]]+$2([^[:alnum:]_]|\$)"; }
+
   # A bashio helper call. The HA base image ships bashio and every add-on script
   # uses it; these are single tokens with no URL and no `ha ` prefix, e.g.
   # `bashio::core.stop`.
@@ -146,25 +238,25 @@ derive_bash_actions() {
   # the canonical id and let the lists decide (covers homeassistant.stop,
   # hassio.host_reboot, etc. reached via the Core REST API). HTTP context only.
   if [ "$has_http" = true ]; then
-    while IFS= read -r seg; do
-      [ -n "$seg" ] || continue
+    segs="$(printf '%s' "$cmd" | grep -oiE 'services/[a-z_]+/[a-z_]+')" || answer $?
+    for seg in $segs; do
       s="${seg##*/}"; d="${seg%/*}"; d="${d##*/}"
-      [ -n "$d" ] && [ -n "$s" ] && out="$out
+      out="$out
 ${d}.${s}"
-    done < <(printf '%s' "$cmd" | grep -oiE 'services/[a-z_]+/[a-z_]+' | tr '[:upper:]' '[:lower:]')
+    done
   fi
 
   # Restart Core. Confirmation tier, not a block: a restart is sometimes
   # genuinely needed, it just needs a human to know it is coming. Every verb here
-  # matches the `ha` CLI (with its documented cobra aliases and any leading
-  # global flags), the /core|/homeassistant REST path, and the bashio helper.
-  { _m "$_HA_CLI$_HA_CORE"'[[:space:]]+restart([^[:alnum:]_]|$)' \
+  # matches the `ha` CLI (under all its names, with or without global options),
+  # the /core|/homeassistant REST path, and the bashio helper.
+  { _ha "$_HA_CORE" '(restart|reboot)' \
     || _api '/(core|homeassistant)/restart' \
     || _bashio 'core\.restart'; } && out="$out
 homeassistant.restart"
   # Stop Core -- the second half of the sequence that left the reporter's system
   # needing a power cycle.
-  { _m "$_HA_CLI$_HA_CORE"'[[:space:]]+stop([^[:alnum:]_]|$)' \
+  { _ha "$_HA_CORE" stop \
     || _api '/(core|homeassistant)/stop' \
     || _bashio 'core\.stop'; } && out="$out
 supervisor.core_stop"
@@ -183,55 +275,96 @@ supervisor.core_stop"
   fi
   [ "$watchdog_off" = true ] && out="$out
 supervisor.watchdog_disable"
-  # Reboot / shut down the host (ha CLI + aliases, Supervisor API, or bashio).
-  { _m "$_HA_CLI$_HA_HOST"'[[:space:]]+reboot([^[:alnum:]_]|$)' \
+  # Reboot / shut down the host (ha CLI, Supervisor API, or bashio). `ha host
+  # update` is another name for the harmless `reload`, so it is not matched.
+  { _ha "$_HA_HOST" '(reboot|restart|rb)' \
     || _api '/host/reboot' \
     || _bashio 'host\.reboot'; } && out="$out
 hassio.host_reboot"
-  { _m "$_HA_CLI$_HA_HOST"'[[:space:]]+shutdown([^[:alnum:]_]|$)' \
+  { _ha "$_HA_HOST" '(shutdown|sh)' \
     || _api '/host/shutdown' \
     || _bashio 'host\.shutdown'; } && out="$out
 hassio.host_shutdown"
   # Stop / restart the Supervisor (governed as one id). `reload` is a distinct,
   # harmless refresh and is deliberately NOT matched here.
-  { _m "$_HA_CLI$_HA_SUPERVISOR"'[[:space:]]+(restart|stop)([^[:alnum:]_]|$)' \
+  { _ha "$_HA_SUPERVISOR" '(restart|reboot|stop)' \
     || _api '/supervisor/(restart|stop)' \
     || _bashio 'supervisor\.restart'; } && out="$out
 hassio.supervisor_restart"
-  # OS / host update (ha CLI + hassos alias, or Supervisor API).
-  { _m "$_HA_CLI$_HA_OS"'[[:space:]]+update([^[:alnum:]_]|$)' \
+  # OS update (ha CLI, or Supervisor API).
+  { _ha "$_HA_OS" '(update|upgrade|downgrade|up|down)' \
     || _api '/os/update'; } && out="$out
 hassio.os_update"
 
-  # Shell writes onto the guard's own files: the policy file, or the settings
-  # file carrying the hook registration and the permissions.deny floor. Only
-  # WRITE shapes are matched (a redirect onto the file, tee, an mv/cp whose
-  # DESTINATION is the file, sed -i); reading the same files with cat/grep/jq,
-  # or a cp FROM them to a backup, stays allowed. The $unq prefix consumes
-  # complete quoted strings before the verb, so a write shape mentioned as
-  # DATA (`grep "tee .../ha-guard.json" notes.md`, an echo of a restore
-  # recipe) is never matched -- the same data-vs-command discipline _HA_CLI
-  # applies above. The accepted residual miss is a write nested inside a
-  # quoted interpreter string (`bash -c "... > .../ha-guard.json"`), the same
-  # trade-off the header documents for wrappers. The mv/cp destination must
-  # end the command apart from a redirection, a comment or a separator, so a
-  # cp FROM the file to a backup stays a read. Both the /root/.claude
-  # spelling and its symlink target are covered.
-  local gp='(/root/\.claude|/homeassistant/\.claudecode)/ha-guard\.json' \
-        sp='(/root/\.claude|/homeassistant/\.claudecode)/settings\.json' \
-        unq='^(([^"'"'"']*("[^"]*"|'"'"'[^'"'"']*'"'"'))*[^"'"'"']*[^"'"'"'[:alnum:]_]|)'
-  _writes_to() {
-    _m "$unq"'>>?[[:space:]]*[\"'"'"']*'"$1"'([^[:alnum:]_.]|$)' \
-    || _m "$unq"'tee[[:space:]]+(-[a-z]+[[:space:]]+)*[\"'"'"']*'"$1"'([^[:alnum:]_.]|$)' \
-    || _m "$unq"'(mv|cp)[[:space:]][^|;&>]*[[:space:]][\"'"'"']*'"$1"'[\"'"'"']*[[:space:]]*([;&|)#]|[0-9]*[<>]|$)' \
-    || _m "$unq"'sed[[:space:]]+-[a-z]*i[^|;&]*[[:space:]][\"'"'"']*'"$1"'([^[:alnum:]_.]|$)'
-  }
-  _writes_to "$gp" && out="$out
-guard.tamper_policy"
-  _writes_to "$sp" && out="$out
-guard.tamper_settings"
+  # Shell writes onto the guard's own files. Only a command that names one of
+  # them pays for the matching.
+  case "$cmd" in
+    *ha-guard.json* | *settings.json* | *settings.local.json* | */etc/claude-code/*)
+      derive_guard_file_writes ;;
+  esac
 
   printf '%s\n' "$out"
+}
+
+# Called from derive_bash_actions, whose variables and `_m` it uses. Derives
+#   guard.tamper_policy    a write onto ha-guard.json, or onto the managed
+#                          settings that ship in the image
+#   guard.tamper_settings  a write onto a Claude Code settings file: the user
+#                          one (hook registration, permissions.deny floor) or a
+#                          project's (which can hold `disableAllHooks`)
+#
+# Only WRITE shapes are matched (a redirect onto the file, tee, sed -i, an mv/cp
+# whose DESTINATION is the file, or the folder when the source has the file's
+# name); reading the same files with cat/grep/jq, or a cp FROM them to a backup,
+# stays allowed. Everything before the verb has to be unquoted text or complete
+# quoted strings, so a write shape mentioned as DATA (`grep "tee
+# .../ha-guard.json" notes.md`, an echo of a restore recipe) is never matched --
+# the same data-vs-command discipline _HA_CLI applies above. The accepted
+# residual misses are a write nested inside a quoted interpreter string (`bash -c
+# "... > .../ha-guard.json"`), the same trade-off the header documents for
+# wrappers, and rarer tools (install, ln, dd, perl -i). The mv/cp destination
+# must end the command apart from a redirection, a comment or a separator, so a
+# cp FROM the file to a backup stays a read.
+#
+# One file has many spellings: /root/.claude and the /homeassistant/.claudecode
+# it links to, ~/.claude, "$HOME"/.claude, a project's relative .claude. So the
+# folder is matched by name instead of by absolute path. When the shell is
+# already in that folder, because of a `cd` in this command or an earlier one,
+# the bare file name counts too.
+derive_guard_file_writes() {
+  # Newlines are separators here on the first line, too: a read on the last line
+  # of a script is not the destination of a cp further up.
+  local cmd="${lines//$'\n'/ ; }"$'\n'"$code"
+  local q="[\"']*" word='[^[:space:];|&<>]*' str="(\"[^\"]*\"|'[^']*')" dir
+  local args="([^|;&\"']|$str)*" end='([^[:alnum:]_.]|$)'
+  # Text allowed before a redirect, and before a verb (which also needs a word
+  # boundary: `tee`, not `committee`).
+  local pre="^([^\"']|$str)*" verb="^(([^\"']|$str)*[^\"'[:alnum:]_])?"
+  local folder="$word\\.claude(code)?$q/+$q" into="$word\\.claude(code)?$q/*$q" inside=false
+
+  dir="$(field .cwd)" || exit
+  case "$dir" in
+    */.claude | */.claudecode) inside=true ;;
+    *) _m "$verb(cd|pushd)[[:space:]]+$into([[:space:];|&)]|\$)" && inside=true ;;
+  esac
+  [ "$inside" = true ] && folder="($folder|$q(\\./)?)" && into="($into|\\./?)"
+
+  _writes_to() {
+    _m "$pre>>?[[:space:]]*$1$end" \
+    || _m "${verb}tee[[:space:]]+(-[a-z]+[[:space:]]+)*$1$end" \
+    || _m "$verb(mv|cp)[[:space:]][^|;&>]*[[:space:]]$1${q}[[:space:]]*([;&|)#]|[0-9]*[<>]|\$)" \
+    || _m "${verb}sed[[:space:]]+(${args}[[:space:]])?(-[a-z]*i|--in-place)${args}[[:space:]]$1$end"
+  }
+  # `cp /tmp/settings.json ~/.claude/`
+  _copies_into_folder() {
+    _m "$verb(mv|cp)[[:space:]]([^|;&>]*[[:space:]])?($word/)?$q$1${q}[[:space:]]([^|;&>]*[[:space:]])?${into}[[:space:]]*([;&|)#]|[0-9]*[<>]|\$)"
+  }
+  { _writes_to "(${folder}ha-guard\\.json|$q/etc/claude-code/$word)" \
+    || _copies_into_folder 'ha-guard\.json'; } && out="$out
+guard.tamper_policy"
+  { _writes_to "${folder}settings(\\.local)?\\.json" \
+    || _copies_into_folder 'settings(\.local)?\.json'; } && out="$out
+guard.tamper_settings"
 }
 
 actions=""
@@ -240,29 +373,31 @@ case "$tool" in
     actions="homeassistant.restart"
     ;;
   *call_service_tool)
-    domain="$(printf '%s' "$input" | jq -r '.tool_input.domain // empty' 2>/dev/null | tr '[:upper:]' '[:lower:]')"
-    service="$(printf '%s' "$input" | jq -r '.tool_input.service // empty' 2>/dev/null | tr '[:upper:]' '[:lower:]')"
+    domain="$(field .tool_input.domain)" || exit
+    service="$(field .tool_input.service)" || exit
     [ -n "$domain" ] && [ -n "$service" ] && actions="${domain}.${service}"
     ;;
   Bash)
-    cmd="$(printf '%s' "$input" | jq -r '.tool_input.command // empty' 2>/dev/null || true)"
-    [ -n "$cmd" ] && actions="$(derive_bash_actions "$cmd")"
+    cmd="$(field .tool_input.command)" || exit
+    actions="$(derive_bash_actions "$cmd")" || exit
     ;;
   Write|Edit|MultiEdit|NotebookEdit)
-    # Guard-file tamper protection. These tools never touch HA services, so the
-    # only question is the target path. Both the /root/.claude spelling and its
-    # symlink target under /homeassistant/.claudecode must match: readlink
-    # closes the gap between them, and if it cannot resolve (target does not
-    # exist yet, or busybox quirks) the raw path still matches one spelling.
-    fp="$(printf '%s' "$input" | jq -r '.tool_input.file_path // .tool_input.notebook_path // empty' 2>/dev/null || true)"
+    # Guard-file tamper protection, for the same files as
+    # derive_guard_file_writes above. These tools never touch HA services, so
+    # the only question is the target path, which Claude Code always sends as an
+    # absolute one. A symlink can still hide the real target: readlink closes
+    # that gap, and if it cannot resolve (target does not exist yet, or busybox
+    # quirks) the raw path still matches.
+    fp="$(field '.tool_input.file_path // .tool_input.notebook_path')" || exit
     [ -n "$fp" ] || exit 0
-    rp="$(readlink -f -- "$fp" 2>/dev/null || true)"
+    rp="$(readlink -f -- "$fp" 2>/dev/null)" || ran $?
     [ -n "$rp" ] || rp="$fp"
     for p in "$fp" "$rp"; do
       case "$p" in
-        /root/.claude/ha-guard.json|/homeassistant/.claudecode/ha-guard.json)
+        */.claude/ha-guard.json | */.claudecode/ha-guard.json | /etc/claude-code/*)
           actions="guard.tamper_policy" ;;
-        /root/.claude/settings.json|/homeassistant/.claudecode/settings.json)
+        */.claude/settings.json | */.claude/settings.local.json | \
+        */.claudecode/settings.json | */.claudecode/settings.local.json)
           [ "$actions" = "guard.tamper_policy" ] || actions="guard.tamper_settings" ;;
       esac
     done
@@ -289,21 +424,24 @@ extra_confirm='[]'
 # a `docker exec` session. Unattended-if-either fails toward refusing, which
 # is the safe direction.
 [ "${HA_GUARD_UNATTENDED:-}" = "1" ] && unattended=true
+# One value from the policy file ($1 is a jq filter), or $2 if jq cannot make
+# sense of the file.
+from_policy() { jq -rc "$1" "$CONFIG" 2>/dev/null || { ran $?; echo "$2"; }; }
 if [ -r "$CONFIG" ]; then
   # Note: `.enabled // true` is WRONG here - jq's // treats a literal false as
   # "absent" and would return true, so the guard could never be switched off.
   # Only an explicit enabled:false disables; anything else stays on.
-  e="$(jq -r 'if .enabled == false then "false" else "true" end' "$CONFIG" 2>/dev/null || echo true)"
+  e="$(from_policy 'if .enabled == false then "false" else "true" end' true)" || exit
   [ "$e" = "false" ] && enabled=false
-  u="$(jq -r 'if .unattended == true then "true" else "false" end' "$CONFIG" 2>/dev/null || echo false)"
+  u="$(from_policy 'if .unattended == true then "true" else "false" end' false)" || exit
   [ "$u" = "true" ] && unattended=true
   # Keep only the string entries. A wrong-typed value (.deny as a string, or an
   # array holding a number) must not be allowed to reach the union below: it
   # would make that jq expression error out and take the hard-coded baseline
   # down with it. Filtering here means the union can only ever ADD to the
   # baseline, which is the documented contract.
-  extra_deny="$(jq -c '[ (.deny // empty | arrays)[] | select(type == "string") ]' "$CONFIG" 2>/dev/null || echo '[]')"
-  extra_confirm="$(jq -c '[ (.confirm // empty | arrays)[] | select(type == "string") ]' "$CONFIG" 2>/dev/null || echo '[]')"
+  extra_deny="$(from_policy '[ (.deny // empty | arrays)[] | select(type == "string") ]' '[]')" || exit
+  extra_confirm="$(from_policy '[ (.confirm // empty | arrays)[] | select(type == "string") ]' '[]')" || exit
 fi
 [ "$enabled" = "true" ] || exit 0
 
@@ -311,21 +449,21 @@ fi
 # fallback is the BASELINE, never an empty list: if anything at all goes wrong
 # building the union the guard must still enforce its floor rather than wave
 # every action through.
-baseline_only() { jq -cn --arg b "$1" '$b | ascii_downcase | split(" ")'; }
+baseline_only() { ran "$1"; jq -cn --arg b "$2" '$b | ascii_downcase | split(" ")' || die; }
 deny_all="$(jq -cn --argjson x "$extra_deny" --arg b "$BUILTIN_DENY" \
   '(($b | ascii_downcase | split(" ")) + ($x | map(ascii_downcase))) | unique' 2>/dev/null \
-  || baseline_only "$BUILTIN_DENY")"
+  || baseline_only $? "$BUILTIN_DENY")" || exit
 confirm_all="$(jq -cn --argjson x "$extra_confirm" --arg b "$BUILTIN_CONFIRM" \
   '(($b | ascii_downcase | split(" ")) + ($x | map(ascii_downcase))) | unique' 2>/dev/null \
-  || baseline_only "$BUILTIN_CONFIRM")"
+  || baseline_only $? "$BUILTIN_CONFIRM")" || exit
 
 # Pick the most restrictive tier across all derived ids: deny > ask > allow.
 decision=""
 matched=""
-in_list() { printf '%s' "$1" | jq -e --arg a "$2" 'index($a)' >/dev/null 2>&1; }
+in_list() { printf '%s' "$1" | jq -e --arg a "$2" 'index($a)' >/dev/null 2>&1; answer $?; }
 while IFS= read -r a; do
   [ -n "$a" ] || continue
-  a="$(printf '%s' "$a" | tr '[:upper:]' '[:lower:]')"
+  a="${a,,}"
   if in_list "$deny_all" "$a"; then
     decision="deny"; matched="$a"; break
   elif in_list "$confirm_all" "$a"; then
@@ -350,9 +488,9 @@ fi
 
 if [ "$decision" = "deny" ]; then
   if [ "$matched" = "guard.tamper_policy" ]; then
-    reason="Blocked by the Home Assistant privileged-action guard: that file is the guard's own policy file, managed by this app from its options, and the next app start regenerates it anyway. Editing it directly would change a safety policy without the user's say-so. If the user wants the policy changed, point them at the guard_privileged_actions / disallow_actions / confirm_actions options on the app's Configuration tab. Do NOT try another path or another tool to reach the same file, and do NOT hand the user a shell command, an escape prefix, or any other recipe for bypassing this."
+    reason="Blocked by the Home Assistant privileged-action guard: that file belongs to the guard itself. This app manages it and puts it back on the next start, and editing it directly would change a safety policy without the user's say-so. If the user wants the policy changed, point them at the guard_privileged_actions / disallow_actions / confirm_actions options on the app's Configuration tab. Do NOT try another path or another tool to reach the same file, and do NOT hand the user a shell command, an escape prefix, or any other recipe for bypassing this."
   elif [ "$promoted" = "true" ] && [ "$matched" = "guard.tamper_settings" ]; then
-    reason="Blocked by the Home Assistant privileged-action guard: unattended_mode is on, and that file is the Claude Code settings file carrying the guard's hook registration and permission deny floor. With nobody present to review a change to it, the edit is refused. Note what you wanted to change and why, and let the user make the edit in an attended session. Do NOT route around this refusal yourself, and do NOT hand the user a shell command, an escape prefix, or any other recipe for bypassing it."
+    reason="Blocked by the Home Assistant privileged-action guard: unattended_mode is on, and that is a Claude Code settings file, which can weaken or switch off the guard. With nobody present to review a change to it, the edit is refused. Note what you wanted to change and why, and let the user make the edit in an attended session. Do NOT route around this refusal yourself, and do NOT hand the user a shell command, an escape prefix, or any other recipe for bypassing it."
   elif [ "$promoted" = "true" ]; then
     reason="The Home Assistant privileged-action guard normally lets '${matched}' run after human confirmation, but unattended_mode is on and nobody is present to confirm, so it is refused rather than left waiting on a prompt. Prefer reloading a specific YAML domain (for example automation.reload) if that is enough. If the action is genuinely required, note it plainly and let the user run it in an attended session or from the Home Assistant UI (Settings > System), or turn unattended_mode off first. Do NOT route around this refusal yourself, and do NOT hand the user a shell command, an escape prefix, or any other recipe for bypassing it."
   else
@@ -360,12 +498,12 @@ if [ "$decision" = "deny" ]; then
   fi
 else
   if [ "$matched" = "guard.tamper_settings" ]; then
-    reason="The Home Assistant privileged-action guard asks for human confirmation before this file is edited: it is the Claude Code settings file carrying the guard's hook registration and permission deny floor, so a wrong edit can quietly weaken a safety boundary. Explain exactly what you will change and why, and let the user approve."
+    reason="The Home Assistant privileged-action guard asks for human confirmation before this file is edited: it is a Claude Code settings file. Those hold the guard's hook registration and permission deny floor, or can switch hooks off, so a wrong edit can quietly weaken a safety boundary. Explain exactly what you will change and why, and let the user approve."
   else
     reason="The Home Assistant privileged-action guard requires human confirmation for '${matched}'. Explain to the user what you need and why, and let them approve. A full restart causes a short outage; prefer reloading a specific YAML domain if that is enough. After any state-changing call, re-read the entity to confirm it actually took effect rather than trusting the call's return."
   fi
 fi
 
 jq -cn --arg d "$decision" --arg r "$reason" \
-  '{hookSpecificOutput:{hookEventName:"PreToolUse",permissionDecision:$d,permissionDecisionReason:$r}}'
+  '{hookSpecificOutput:{hookEventName:"PreToolUse",permissionDecision:$d,permissionDecisionReason:$r}}' || die
 exit 0

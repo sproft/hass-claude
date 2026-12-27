@@ -1,0 +1,17 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash|Write|Edit|MultiEdit|NotebookEdit|mcp__homeassistant__call_service_tool|mcp__homeassistant__restart_ha",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/usr/local/bin/ha-privileged-guard.sh",
+            "timeout": 10,
+            "onFailure": "block"
+          }
+        ]
+      }
+    ]
+  }
+}

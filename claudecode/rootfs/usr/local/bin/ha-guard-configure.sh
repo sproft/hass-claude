@@ -21,8 +21,16 @@ OPTIONS_FILE="${HA_GUARD_OPTIONS:-/data/options.json}"
 GUARD_FILE="${HA_GUARD_CONFIG:-/root/.claude/ha-guard.json}"
 HOOK_CMD="${HA_GUARD_HOOK:-/usr/local/bin/ha-privileged-guard.sh}"
 # Write/Edit/MultiEdit/NotebookEdit are on the matcher for guard-file tamper
-# protection only: the hook exits immediately for any file that is not the
-# guard's own policy or settings file, so ordinary edits stay un-prompted.
+# protection only: the hook exits immediately for any file that is not one of
+# the guard's own or a Claude Code settings file, so ordinary edits stay
+# un-prompted.
+#
+# The image registers the same hook in /etc/claude-code/managed-settings.json,
+# where `disableAllHooks` cannot reach it. This registration stays because
+# Claude Code ignores that file when a claude.ai organization delivers managed
+# settings of its own. Keep the two identical (CI compares them). With the guard
+# turned off only this one is removed; the managed hook then reads
+# enabled:false from the policy file and lets everything through.
 MATCHER="Bash|Write|Edit|MultiEdit|NotebookEdit|mcp__homeassistant__call_service_tool|mcp__homeassistant__restart_ha"
 
 # Defaults must mirror the `options:` block in claudecode/config.yaml. They are
@@ -39,18 +47,25 @@ DEFAULT_CONFIRM='["homeassistant.restart","hassio.supervisor_restart"]'
 # SCOPE, honestly: permissions.deny rules are literal command-PREFIX matches, so
 # this floor can only cover the `ha` CLI, and only the block-tier verbs (never
 # `ha core restart`, which is confirm-tier and legitimate with a human OK). It
-# does NOT cover a curl to the Supervisor API, nor leading global flags
-# (`ha --raw core stop`). Those rely on the hook, which reads structured
-# arguments. The floor lists the documented cobra aliases for each verb
-# (`ha ha`/`ha homeassistant`/`ha home-assistant` for core, `ha ho` for host,
-# `ha su`/`ha super` for supervisor, `ha hassos` for os) so the most obvious
-# spellings are covered even without the hook.
-DENY_FLOOR='["Bash(ha core stop:*)","Bash(ha ha stop:*)","Bash(ha homeassistant stop:*)","Bash(ha home-assistant stop:*)","Bash(ha host reboot:*)","Bash(ha ho reboot:*)","Bash(ha host shutdown:*)","Bash(ha ho shutdown:*)","Bash(ha os update:*)","Bash(ha hassos update:*)"]'
+# does NOT cover a curl to the Supervisor API, nor global options
+# (`ha --raw-json core stop`). Those rely on the hook. The floor lists every name
+# the `ha` CLI accepts for a group and for its commands (`ha ho restart` is
+# `ha host reboot`), so the plain spellings are covered even without the hook.
+# The hook has the same names in its patterns, and CI asks the `ha` program for
+# all of them and tries both. Dropping a name here later would not remove its
+# rule from existing settings files.
+deny_floor() {
+  printf 'Bash(ha %s:*)\n' \
+    {core,ha,homeassistant,home-assistant}' stop' \
+    {host,ho}' '{reboot,restart,rb,shutdown,sh} \
+    {os,hassos}' '{update,upgrade,downgrade,up,down} | jq -Rnc '[inputs]'
+}
 
 if ! command -v jq >/dev/null 2>&1; then
   echo '[WARN] jq unavailable; privileged-action guard not configured'
   exit 0
 fi
+DENY_FLOOR="$(deny_floor)"
 
 # Resolve options with defaults.
 # `.guard_privileged_actions // true` is WRONG: jq's // treats a literal false
@@ -100,12 +115,14 @@ TMP="$(dirname "$SETTINGS_FILE")/.settings.guard.tmp"
 if [ "$ENABLED" = "true" ]; then
   # Install: drop any previous guard hook entry (idempotent across reboots),
   # add ours, and union the deny floor in. User-added hooks/denies are kept.
+  # onFailure: without it Claude Code goes ahead with the call when the hook
+  # crashes or times out. Versions before 2.1.295 do not know the key.
   if jq --arg hook "$HOOK_CMD" --arg matcher "$MATCHER" --argjson floor "$DENY_FLOOR" '
         .hooks = (.hooks // {})
         | .hooks.PreToolUse = (
             [ (.hooks.PreToolUse // [])[]
               | select( ([ .hooks[]? | .command ] | index($hook)) | not ) ]
-            + [ { matcher: $matcher, hooks: [ { type: "command", command: $hook, timeout: 10 } ] } ] )
+            + [ { matcher: $matcher, hooks: [ { type: "command", command: $hook, timeout: 10, onFailure: "block" } ] } ] )
         | .permissions = (.permissions // {})
         | .permissions.deny = (((.permissions.deny // []) + $floor) | unique)
       ' "$SETTINGS_FILE" > "$TMP" 2>/dev/null && mv "$TMP" "$SETTINGS_FILE"; then
