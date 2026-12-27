@@ -36,13 +36,19 @@
 #       {"hookSpecificOutput":{"hookEventName":"PreToolUse",
 #         "permissionDecision":"deny"|"ask","permissionDecisionReason":"..."}}
 #     "deny" blocks outright; "ask" forces an interactive human confirmation.
-#   - Any other exit status counts as a failure, which refuses the call.
+#   - Exit 2 refuses the call and shows stderr to Claude. That is what die() does
+#     when a program this script needs fails. Any other status is a crash.
 #
 # Every vector (MCP call_service_tool, the restart_ha convenience tool, and
 # shell commands via curl / the `ha` CLI) is reduced to canonical
 # "domain.service" ids, then looked up in the effective lists.
 
 set -u
+
+# Every pattern below is ASCII. In the UTF-8 locale of the image, a single umlaut
+# or degree sign makes bash so slow at replacing the newlines in front of it that
+# a long command takes this hook past its limit of 10 seconds.
+export LC_ALL=C
 
 CONFIG="${HA_GUARD_CONFIG:-/root/.claude/ha-guard.json}"
 
@@ -78,8 +84,9 @@ _API_AUTHORITY='(https?://[^[:space:]]*|supervisor|hassio|172\.30\.32\.2|[$]\{?[
 # program (`sh -c '...'`, `xargs ha ...`) is missed, which this app never needs
 # and the MCP path and deny floor still cover for the direct forms. Global flags
 # may sit between the binary and the command group (`ha --no-progress core
-# stop`), so they are skipped here.
-_HA_CLI='(^|[|;&(){}`])[[:space:]]*ha([[:space:]]+--[a-z-]+([= ][^[:space:]]+)?)*[[:space:]]+'
+# stop`), so they are skipped here. In front of the binary, variable assignments
+# and its path are (`SUPERVISOR_TOKEN=$T /usr/local/bin/ha core stop`).
+_HA_CLI='(^|[|;&(){}`])[[:space:]]*([a-z_][a-z0-9_]*=[^[:space:]]*[[:space:]]+)*([^[:space:]|;&(){}<>=]*/)?ha([[:space:]]+--[a-z-]+([= ][^[:space:]]+)?)*[[:space:]]+'
 # The CLI's command groups carry documented cobra aliases, so `ha ha stop`,
 # `ha homeassistant stop`, `ha su restart`, `ha ho reboot` and `ha hassos update`
 # are all real spellings of the same operations. Matching only the canonical
@@ -89,10 +96,23 @@ _HA_HOST='(host|ho)'
 _HA_SUPERVISOR='(supervisor|super|su)'
 _HA_OS='(os|hassos)'
 
-# jq parses the hook payload. If it is somehow unavailable we cannot read the
-# arguments to make a decision, so defer (the settings-level permissions.deny
-# floor still covers the worst shell commands). jq is a hard image dependency.
-command -v jq >/dev/null 2>&1 || exit 0
+# A program this script needs failed: it was killed, most likely for lack of
+# memory, it did not start, or it is jq and cannot parse the call (older Claude
+# Code versions pass on half an emoji as it is). What the call would do is then
+# unknown, so refuse it. In a subshell this only ends the subshell, hence the
+# `|| exit` after each $(...) that can get here.
+die() {
+  echo "The Home Assistant privileged-action guard could not check this call, because a program it needs failed. The system may be out of memory, or the call may contain a broken Unicode character. The call was refused and nothing has run. Try it once more. If it is refused again, tell the user and suggest that they restart this app." >&2
+  exit 2
+}
+# $1 is the exit status of a program that answers with 0 for yes and 1 for no.
+answer() { [ "$1" -le 1 ] || die; return "$1"; }
+# $1 is the exit status of a program that may fail, but must have run: 126 and
+# 127 mean that it did not start, anything higher that it was killed.
+ran() { [ "$1" -lt 126 ] || die; }
+
+# One field of the tool call, empty if the call does not have it.
+field() { printf '%s' "$input" | jq -r "$1 // empty" 2>/dev/null || die; }
 
 # Read the tool call FIRST and derive its action ids before touching the policy
 # file: with Write/Edit on the hook matcher this script now runs on every
@@ -108,8 +128,8 @@ policy=""
 { IFS= read -r policy < "$CONFIG"; } 2>/dev/null
 case "$policy" in '{"enabled":false,'*) exit 0 ;; esac
 
-tool="$(printf '%s' "$input" | jq -r '.tool_name // empty' 2>/dev/null || true)"
-[ -n "$tool" ] || exit 0
+tool="$(field .tool_name)" || exit
+[ -n "$tool" ] || die   # every call has a name, so this one did not arrive
 
 # Reduce a shell command to its code, on one line, so that a pattern can tell a
 # command from text that mentions one. Comments, heredoc text and escaped
@@ -117,7 +137,7 @@ tool="$(printf '%s' "$input" | jq -r '.tool_name // empty' 2>/dev/null || true)"
 # Wherever a command can start there is a separator: a newline becomes `;`, and
 # so do words that a command follows, like `then`, `do` or `timeout 60`.
 shell_code() {
-  LC_ALL=C awk -v SQ="'" '
+  awk -v SQ="'" '
     heredoc != "" { sub(/^[ \t]+/, ""); if ($0 == heredoc) heredoc = ""; next }
     {
       n = length($0)
@@ -133,7 +153,7 @@ shell_code() {
           escapes = (c == "\"" || substr($0, i - 1, 1) == "$"); quote = c
         } else if (c == "#" && (i == 1 || index(" ;&|()", substr($0, i - 1, 1)))) {
           break
-        } else if (c == "<" && match(substr($0, i), /^<<<|^<<-?[ \t]*[^ \t<>|;&()0-9$][^ \t<>|;&()]*/)) {
+        } else if (substr($0, i, 2) == "<<" && match(substr($0, i), /^<<<|^<<-?[ \t]*[^ \t<>|;&()0-9$][^ \t<>|;&()]*/)) {
           c = substr($0, i, RLENGTH); i += RLENGTH - 1
           if (c != "<<<") {
             heredoc = c; sub(/^<<-?[ \t]*/, "", heredoc); gsub("[\"\\\\" SQ "]", "", heredoc)
@@ -158,7 +178,7 @@ shell_code() {
 # but deeper obfuscation (variable indirection, base64, an interpreter) is out
 # of scope. The MCP path and the settings deny floor are the hard layers.
 derive_bash_actions() {
-  local cmd lines code out="" seg d s
+  local cmd lines code out="" segs seg d s
   # Join `\<newline>` continuations and flatten whitespace so a split command
   # cannot slip past the single-line patterns below. Done with bash parameter
   # expansion (portable, no dependence on sed multiline semantics).
@@ -171,9 +191,9 @@ derive_bash_actions() {
   # command. The second is the code alone. It is what catches `ha core restart`
   # on the second line of a script, and a write below a comment with an
   # apostrophe in it, which throws off the pairing of quotes on the first line.
-  code="$(printf '%s' "$lines" | shell_code)"
+  code="$(printf '%s' "$lines" | shell_code)" || die
   cmd="${lines//$'\n'/ }"$'\n'"$code"
-  _m() { printf '%s' "$cmd" | grep -Eiq -- "$1"; }
+  _m() { printf '%s' "$cmd" | grep -Eiq -- "$1"; answer $?; }
 
   # Does the line actually make an HTTP request, or invoke the `ha` CLI? The
   # path- and body-shaped patterns below (a REST /services/ segment, a Supervisor
@@ -208,12 +228,12 @@ derive_bash_actions() {
   # the canonical id and let the lists decide (covers homeassistant.stop,
   # hassio.host_reboot, etc. reached via the Core REST API). HTTP context only.
   if [ "$has_http" = true ]; then
-    while IFS= read -r seg; do
-      [ -n "$seg" ] || continue
+    segs="$(printf '%s' "$cmd" | grep -oiE 'services/[a-z_]+/[a-z_]+')" || answer $?
+    for seg in $segs; do
       s="${seg##*/}"; d="${seg%/*}"; d="${d##*/}"
-      [ -n "$d" ] && [ -n "$s" ] && out="$out
+      out="$out
 ${d}.${s}"
-    done < <(printf '%s' "$cmd" | grep -oiE 'services/[a-z_]+/[a-z_]+' | tr '[:upper:]' '[:lower:]')
+    done
   fi
 
   # Restart Core. Confirmation tier, not a block: a restart is sometimes
@@ -311,7 +331,7 @@ derive_guard_file_writes() {
   local pre="^([^\"']|$str)*" verb="^(([^\"']|$str)*[^\"'[:alnum:]_])?"
   local folder="$word\\.claude(code)?$q/+$q" into="$word\\.claude(code)?$q/*$q" inside=false
 
-  dir="$(printf '%s' "$input" | jq -r '.cwd // empty' 2>/dev/null || true)"
+  dir="$(field .cwd)" || exit
   case "$dir" in
     */.claude | */.claudecode) inside=true ;;
     *) _m "$verb(cd|pushd)[[:space:]]+$into([[:space:];|&)]|\$)" && inside=true ;;
@@ -342,13 +362,13 @@ case "$tool" in
     actions="homeassistant.restart"
     ;;
   *call_service_tool)
-    domain="$(printf '%s' "$input" | jq -r '.tool_input.domain // empty' 2>/dev/null | tr '[:upper:]' '[:lower:]')"
-    service="$(printf '%s' "$input" | jq -r '.tool_input.service // empty' 2>/dev/null | tr '[:upper:]' '[:lower:]')"
+    domain="$(field .tool_input.domain)" || exit
+    service="$(field .tool_input.service)" || exit
     [ -n "$domain" ] && [ -n "$service" ] && actions="${domain}.${service}"
     ;;
   Bash)
-    cmd="$(printf '%s' "$input" | jq -r '.tool_input.command // empty' 2>/dev/null || true)"
-    [ -n "$cmd" ] && actions="$(derive_bash_actions "$cmd")"
+    cmd="$(field .tool_input.command)" || exit
+    actions="$(derive_bash_actions "$cmd")" || exit
     ;;
   Write|Edit|MultiEdit|NotebookEdit)
     # Guard-file tamper protection, for the same files as
@@ -357,9 +377,9 @@ case "$tool" in
     # absolute one. A symlink can still hide the real target: readlink closes
     # that gap, and if it cannot resolve (target does not exist yet, or busybox
     # quirks) the raw path still matches.
-    fp="$(printf '%s' "$input" | jq -r '.tool_input.file_path // .tool_input.notebook_path // empty' 2>/dev/null || true)"
+    fp="$(field '.tool_input.file_path // .tool_input.notebook_path')" || exit
     [ -n "$fp" ] || exit 0
-    rp="$(readlink -f -- "$fp" 2>/dev/null || true)"
+    rp="$(readlink -f -- "$fp" 2>/dev/null)" || ran $?
     [ -n "$rp" ] || rp="$fp"
     for p in "$fp" "$rp"; do
       case "$p" in
@@ -393,21 +413,24 @@ extra_confirm='[]'
 # a `docker exec` session. Unattended-if-either fails toward refusing, which
 # is the safe direction.
 [ "${HA_GUARD_UNATTENDED:-}" = "1" ] && unattended=true
+# One value from the policy file ($1 is a jq filter), or $2 if jq cannot make
+# sense of the file.
+from_policy() { jq -rc "$1" "$CONFIG" 2>/dev/null || { ran $?; echo "$2"; }; }
 if [ -r "$CONFIG" ]; then
   # Note: `.enabled // true` is WRONG here - jq's // treats a literal false as
   # "absent" and would return true, so the guard could never be switched off.
   # Only an explicit enabled:false disables; anything else stays on.
-  e="$(jq -r 'if .enabled == false then "false" else "true" end' "$CONFIG" 2>/dev/null || echo true)"
+  e="$(from_policy 'if .enabled == false then "false" else "true" end' true)" || exit
   [ "$e" = "false" ] && enabled=false
-  u="$(jq -r 'if .unattended == true then "true" else "false" end' "$CONFIG" 2>/dev/null || echo false)"
+  u="$(from_policy 'if .unattended == true then "true" else "false" end' false)" || exit
   [ "$u" = "true" ] && unattended=true
   # Keep only the string entries. A wrong-typed value (.deny as a string, or an
   # array holding a number) must not be allowed to reach the union below: it
   # would make that jq expression error out and take the hard-coded baseline
   # down with it. Filtering here means the union can only ever ADD to the
   # baseline, which is the documented contract.
-  extra_deny="$(jq -c '[ (.deny // empty | arrays)[] | select(type == "string") ]' "$CONFIG" 2>/dev/null || echo '[]')"
-  extra_confirm="$(jq -c '[ (.confirm // empty | arrays)[] | select(type == "string") ]' "$CONFIG" 2>/dev/null || echo '[]')"
+  extra_deny="$(from_policy '[ (.deny // empty | arrays)[] | select(type == "string") ]' '[]')" || exit
+  extra_confirm="$(from_policy '[ (.confirm // empty | arrays)[] | select(type == "string") ]' '[]')" || exit
 fi
 [ "$enabled" = "true" ] || exit 0
 
@@ -415,21 +438,21 @@ fi
 # fallback is the BASELINE, never an empty list: if anything at all goes wrong
 # building the union the guard must still enforce its floor rather than wave
 # every action through.
-baseline_only() { jq -cn --arg b "$1" '$b | ascii_downcase | split(" ")'; }
+baseline_only() { ran "$1"; jq -cn --arg b "$2" '$b | ascii_downcase | split(" ")' || die; }
 deny_all="$(jq -cn --argjson x "$extra_deny" --arg b "$BUILTIN_DENY" \
   '(($b | ascii_downcase | split(" ")) + ($x | map(ascii_downcase))) | unique' 2>/dev/null \
-  || baseline_only "$BUILTIN_DENY")"
+  || baseline_only $? "$BUILTIN_DENY")" || exit
 confirm_all="$(jq -cn --argjson x "$extra_confirm" --arg b "$BUILTIN_CONFIRM" \
   '(($b | ascii_downcase | split(" ")) + ($x | map(ascii_downcase))) | unique' 2>/dev/null \
-  || baseline_only "$BUILTIN_CONFIRM")"
+  || baseline_only $? "$BUILTIN_CONFIRM")" || exit
 
 # Pick the most restrictive tier across all derived ids: deny > ask > allow.
 decision=""
 matched=""
-in_list() { printf '%s' "$1" | jq -e --arg a "$2" 'index($a)' >/dev/null 2>&1; }
+in_list() { printf '%s' "$1" | jq -e --arg a "$2" 'index($a)' >/dev/null 2>&1; answer $?; }
 while IFS= read -r a; do
   [ -n "$a" ] || continue
-  a="$(printf '%s' "$a" | tr '[:upper:]' '[:lower:]')"
+  a="${a,,}"
   if in_list "$deny_all" "$a"; then
     decision="deny"; matched="$a"; break
   elif in_list "$confirm_all" "$a"; then
@@ -471,5 +494,5 @@ else
 fi
 
 jq -cn --arg d "$decision" --arg r "$reason" \
-  '{hookSpecificOutput:{hookEventName:"PreToolUse",permissionDecision:$d,permissionDecisionReason:$r}}'
+  '{hookSpecificOutput:{hookEventName:"PreToolUse",permissionDecision:$d,permissionDecisionReason:$r}}' || die
 exit 0

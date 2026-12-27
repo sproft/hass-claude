@@ -330,7 +330,7 @@ Also note that if you run Claude in one-off mode (`claude "..."`) there is nobod
 
 ### Every command is refused with "blocking because onFailure is block"
 
-The safety guard could not run, so Claude Code refuses the call instead of letting it through unchecked. Restart the app first. If it keeps happening, set `guard_privileged_actions: false` to get going again, and please [open an issue](https://github.com/sproft/hass-claude/issues) with what the app's **Log** tab shows.
+The safety guard could not run, so Claude Code refuses the call instead of letting it through unchecked. If the refusal says that the guard "could not check this call", the guard did run, but a program it needs failed, for example because the system is out of memory. In both cases, restart the app first. If it keeps happening, set `guard_privileged_actions: false` to get going again, and please [open an issue](https://github.com/sproft/hass-claude/issues) with what the app's **Log** tab shows.
 
 ### `claude: command not found`, or a permission error
 

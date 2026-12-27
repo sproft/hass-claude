@@ -764,16 +764,17 @@ jobs:
           # MCP call_service_tool, the restart_ha tool, and shell commands.
           mkdir -p smoke/guard
           printf '%s' '{"enabled":true,"deny":["homeassistant.stop","supervisor.core_stop","supervisor.watchdog_disable","hassio.host_reboot","hassio.host_shutdown","hassio.os_update"],"confirm":["homeassistant.restart","hassio.supervisor_restart"]}' > smoke/guard/ha-guard.json
+          # The 10 seconds are the limit from the hook registration.
           run_hook() {
             printf '%s' "$1" | docker run --rm -i \
               -e HA_GUARD_CONFIG=/guard/ha-guard.json \
               -v "$PWD/smoke/guard:/guard:ro" \
-              --entrypoint /usr/local/bin/ha-privileged-guard.sh \
-              hass-claude-test:amd64
+              --entrypoint timeout \
+              hass-claude-test:amd64 10 /usr/local/bin/ha-privileged-guard.sh
           }
           expect() { # $1 desc  $2 payload  $3 expected decision (deny|ask|allow)
             local out got
-            out="$(run_hook "$2")"
+            out="$(run_hook "$2")" || { echo "::error::guard hook '$1' failed or ran out of time"; exit 1; }
             if [ -z "$out" ]; then got=allow; else got="$(printf '%s' "$out" | jq -r '.hookSpecificOutput.permissionDecision')"; fi
             if [ "$got" = "$3" ]; then
               echo "PASS [$3] $1"
@@ -794,6 +795,7 @@ jobs:
           # matched, not just the ha CLI (regression guard, review finding).
           expect "REST stop via /api/services"        '{"tool_name":"Bash","tool_input":{"command":"curl -X POST http://supervisor/core/api/services/homeassistant/stop"}}' deny
           expect "REST hassio.host_reboot"            '{"tool_name":"Bash","tool_input":{"command":"curl -X POST http://supervisor/core/api/services/hassio/host_reboot"}}' deny
+          expect "REST stop, umlaut in the body"      '{"tool_name":"Bash","tool_input":{"command":"curl -X POST http://supervisor/core/api/services/homeassistant/stop -d \"{\\\"note\\\": \\\"für später\\\"}\""}}' deny
           expect "REST light.turn_on (safe)"          '{"tool_name":"Bash","tool_input":{"command":"curl -X POST http://supervisor/core/api/services/light/turn_on"}}'   allow
           # Line-continuation must not slip the command past the matcher.
           expect "bash ha core (cont) stop"           '{"tool_name":"Bash","tool_input":{"command":"ha core \\\n  stop"}}'                                                 deny
@@ -823,6 +825,18 @@ jobs:
           expect "heredoc line names restart (safe)"  '{"tool_name":"Bash","tool_input":{"command":"cat <<EOF > n.md\nTo restart:\nha core restart\nEOF"}}'                allow
           expect "message line names restart (safe)"  '{"tool_name":"Bash","tool_input":{"command":"git commit -m \"Docs\n\nha core restart takes a minute\""}}'         allow
           expect "comment line names restart (safe)"  '{"tool_name":"Bash","tool_input":{"command":"ls\n# then ha core restart"}}'                                         allow
+          # `ha` counts with its path or variables in front of it, too.
+          expect "ha by its full path"                '{"tool_name":"Bash","tool_input":{"command":"/usr/local/bin/ha core restart"}}'                                     ask
+          expect "ha behind a variable"               '{"tool_name":"Bash","tool_input":{"command":"SUPERVISOR_TOKEN=\"$T\" ha core restart"}}'                            ask
+          expect "ha path behind variables, line 2"   '{"tool_name":"Bash","tool_input":{"command":"ha core check\nA=\"b c\" D= /usr/local/bin/ha core stop"}}'             deny
+          expect "grep quoting an ha path (safe)"     '{"tool_name":"Bash","tool_input":{"command":"grep -n \"/usr/local/bin/ha core restart\" notes.md"}}'                allow
+          expect "echo quoting a variable (safe)"     '{"tool_name":"Bash","tool_input":{"command":"echo \"SUPERVISOR_TOKEN=x ha core restart\" >> notes.md"}}'            allow
+          # Long commands have to stay within the time limit. It broke before on
+          # a single umlaut or degree sign, and on a search through the rest of
+          # the line at every `<`.
+          long() { jq -cn "{tool_name: \"Bash\", tool_input: {command: ($1)}}"; }
+          expect "restart below a long heredoc"       "$(long '"cat > t.yaml <<EOF\n" + "name: Außen 21 °C\n" * 10000 + "EOF\nha core restart"')"                         ask
+          expect "restart below a long line"          "$(long '"echo " + "<b>ü</b>" * 40000 + "\nha core restart"')"                                                      ask
           # bashio helper vector (the base image ships bashio).
           expect "bashio core.stop"                   '{"tool_name":"Bash","tool_input":{"command":"bashio::core.stop"}}'                                                  deny
           # False-positive guards: a denied verb quoted as DATA (echo/grep/cat of a
@@ -1013,6 +1027,71 @@ jobs:
               *) echo "::error::tamper reason is missing '$phrase' (got: $twhy)"; exit 1 ;;
             esac
           done
+
+      - name: Guard refuses when a program it needs dies
+        run: |
+          set -euo pipefail
+          # The guard gets its answers from jq, grep and a few others. When one
+          # of them was killed, for lack of memory for example, that could pass
+          # for "nothing found", and the call went ahead. So put a stand-in in
+          # front of each program that kills itself at the n-th call, and go
+          # through all the calls the guard makes. Each time it has to refuse or
+          # ask. PATH holds nothing but the stand-ins, so a program that is
+          # missing from the list shows up as a failure, too.
+          mkdir -p smoke
+          cat > smoke/guard-deaths.sh <<'EOF'
+          set -euo pipefail
+          export HA_GUARD_CONFIG=/tmp/ha-guard.json REAL_PATH="$PATH" DIE_AT
+          mkdir -p /stand-in /root/.claude
+          ln -s /root/.claude/ha-guard.json /tmp/link
+          cat > /stand-in/jq <<'STAND_IN'
+          #!/bin/sh
+          read -r n < /dev/shm/calls; n=$((n + 1)); echo "$n" > /dev/shm/calls
+          [ "$n" -ne "$DIE_AT" ] || { echo "${0##*/}" > /dev/shm/victim; kill -9 $$; }
+          PATH="$REAL_PATH"; exec "${0##*/}" "$@"
+          STAND_IN
+          chmod +x /stand-in/jq
+          for p in awk cat grep readlink; do ln -s jq "/stand-in/$p"; done
+          guard() { # $1 PATH  $2 payload -> RC, OUT
+            RC=0
+            OUT="$(printf '%s' "$2" | PATH="$1" /bin/bash /usr/local/bin/ha-privileged-guard.sh 2>/dev/null)" || RC=$?
+          }
+          deaths() { # $1 desc  $2 payload that is refused or asked about
+            local calls
+            for (( DIE_AT = 1; ; DIE_AT++ )); do
+              echo 0 > /dev/shm/calls
+              guard /stand-in "$2"
+              read -r calls < /dev/shm/calls
+              [ "$calls" -ge "$DIE_AT" ] || break
+              if [ "$RC" != 2 ] && [ -z "$OUT" ]; then
+                echo "::error::'$1' was neither refused nor asked about when $(cat /dev/shm/victim) died (call $DIE_AT)"; exit 1
+              fi
+            done
+            if [ "$RC" != 0 ] || [ -z "$OUT" ]; then
+              echo "::error::no decision on '$1' although nothing died (exit status $RC)"; exit 1
+            fi
+            echo "PASS $1: held up whichever of $((DIE_AT - 1)) calls dies"
+          }
+          echo '{"enabled":true,"deny":["lock.unlock"],"confirm":[]}' > "$HA_GUARD_CONFIG"
+          deaths "restart on the second line"   '{"tool_name":"Bash","tool_input":{"command":"ha core check\nha core restart"}}'
+          deaths "REST call, user's own entry"  '{"tool_name":"Bash","tool_input":{"command":"curl -X POST http://supervisor/core/api/services/lock/unlock"}}'
+          deaths "MCP call, user's own entry"   '{"tool_name":"mcp__homeassistant__call_service_tool","tool_input":{"domain":"lock","service":"unlock"}}'
+          deaths "bare policy name in cwd"      '{"tool_name":"Bash","cwd":"/root/.claude","tool_input":{"command":"mv t ha-guard.json"}}'
+          deaths "Write through a symlink"      '{"tool_name":"Write","tool_input":{"file_path":"/tmp/link","content":"{}"}}'
+          # Nothing starts at all: every call is refused, until the user turns
+          # the guard off. That has to work without any of these programs.
+          LS='{"tool_name":"Bash","tool_input":{"command":"ls"}}'
+          guard /nowhere "$LS"
+          [ "$RC" = 2 ] || { echo "::error::a guard that cannot start any program let a call through"; exit 1; }
+          echo "PASS refused when no program starts"
+          echo '{"enabled":false,"deny":[],"confirm":[]}' > "$HA_GUARD_CONFIG"
+          guard /nowhere "$LS"
+          [ "$RC$OUT" = 0 ] || { echo "::error::turning the guard off does not help when no program starts"; exit 1; }
+          echo "PASS turning the guard off still works then"
+          EOF
+          docker run --rm --network none \
+            -v "$PWD/smoke/guard-deaths.sh:/deaths.sh:ro" \
+            --entrypoint /bin/bash hass-claude-test:amd64 /deaths.sh
 
       - name: Privileged-action guard configurator (issue #29)
         run: |
