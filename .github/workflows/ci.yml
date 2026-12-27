@@ -815,6 +815,14 @@ jobs:
           expect "ha su restart alias (ask)"          '{"tool_name":"Bash","tool_input":{"command":"ha su restart"}}'                                                      ask
           expect "ha hassos update alias"             '{"tool_name":"Bash","tool_input":{"command":"ha hassos update"}}'                                                   deny
           expect "ha --flag core stop"                '{"tool_name":"Bash","tool_input":{"command":"ha --no-progress core stop"}}'                                         deny
+          # The commands have aliases as well, and an option can follow the group.
+          expect "ha host restart is a reboot"        '{"tool_name":"Bash","tool_input":{"command":"ha host restart"}}'                                                    deny
+          expect "ha host sh is a shutdown"           '{"tool_name":"Bash","tool_input":{"command":"ha host sh"}}'                                                         deny
+          expect "ha os upgrade is an update"         '{"tool_name":"Bash","tool_input":{"command":"ha os upgrade"}}'                                                      deny
+          expect "ha core reboot is a restart"        '{"tool_name":"Bash","tool_input":{"command":"ha core reboot"}}'                                                     ask
+          expect "ha host --flag reboot"              '{"tool_name":"Bash","tool_input":{"command":"ha host --raw-json reboot"}}'                                          deny
+          expect "ha host update is a reload (safe)"  '{"tool_name":"Bash","tool_input":{"command":"ha host update"}}'                                                     allow
+          expect "echo quoting an alias (safe)"       '{"tool_name":"Bash","tool_input":{"command":"echo \"ha host restart\" >> notes.md"}}'                               allow
           # A command starts on every line of a script, and after words like
           # `then`. Only the first line used to count, so all of these passed.
           expect "ha restart on the second line"      '{"tool_name":"Bash","tool_input":{"command":"ha core check\nha core restart"}}'                                     ask
@@ -1028,6 +1036,65 @@ jobs:
             esac
           done
 
+      - name: Guard knows every name the ha CLI accepts
+        run: |
+          set -euo pipefail
+          # Both the groups of the `ha` CLI and their commands have aliases:
+          # `ha ho restart` is `ha host reboot`. The guard once knew only those of
+          # the groups, and neither it nor the deny floor stopped the rest. The
+          # image downloads the latest `ha`, so ask the program itself for its
+          # names and try every combination, also with an option in between.
+          mkdir -p smoke
+          cat > smoke/guard-names.sh <<'EOF'
+          set -euo pipefail
+          mkdir -p /root/.claude
+          /usr/local/bin/ha-guard-configure.sh > /dev/null
+          names() { # $1 group  $2 command, if any -> all names of the last one
+            local all
+            all="$(ha "$@" --help | sed -n '/^Aliases:/{n;s/,//g;p;}')"
+            echo "${all:-${!#}}"
+          }
+          decision() {
+            jq -cn --arg c "$1" '{tool_name: "Bash", tool_input: {command: $c}}' \
+              | /usr/local/bin/ha-privileged-guard.sh \
+              | jq -r .hookSpecificOutput.permissionDecision
+          }
+          total=0
+          while read -r want group command; do
+            tried=0
+            for g in $(names "$group"); do
+              for c in $(names "$group" "$command"); do
+                for call in "ha $g $c" "ha $g --raw-json $c"; do
+                  got="$(decision "$call")"
+                  if [ "$got" != "$want" ]; then
+                    echo "::error::'$call' does the same as 'ha $group $command', but the guard said '${got:-allow}' and not '$want'"; exit 1
+                  fi
+                done
+                # The deny floor holds what is refused outright, and nothing else.
+                floor="$(jq --arg r "Bash(ha $g $c:*)" '.permissions.deny | any(. == $r)' /root/.claude/settings.json)"
+                case "$want $floor" in
+                  'deny true' | 'ask false') tried=$((tried + 1)) ;;
+                  *) echo "::error::'ha $g $c' is a case of '$want', but on the deny floor: $floor"; exit 1 ;;
+                esac
+              done
+            done
+            echo "PASS [$want] ha $group $command under all $tried names"
+            total=$((total + tried))
+          done <<'LIST'
+          ask core restart
+          deny core stop
+          deny host reboot
+          deny host shutdown
+          ask supervisor restart
+          deny os update
+          LIST
+          # Six means that no aliases were found, so the help looks different now.
+          [ "$total" -gt 6 ] || echo "::warning::could not read the aliases from the help of the ha CLI"
+          EOF
+          docker run --rm --network none \
+            -v "$PWD/smoke/guard-names.sh:/names.sh:ro" \
+            --entrypoint /bin/bash hass-claude-test:amd64 /names.sh
+
       - name: Guard refuses when a program it needs dies
         run: |
           set -euo pipefail
@@ -1146,7 +1213,7 @@ jobs:
           run_cfg '{"guard_privileged_actions": false}'
           assert "disable keeps user deny"      '(.permissions.deny|index("Bash(rm -rf /:*)"))!=null'
           assert "disable keeps 2nd user deny"  '(.permissions.deny|index("Bash(curl evil.example:*)"))!=null'
-          assert "disable removes our floor"    '(.permissions.deny|index("Bash(ha core stop:*)"))==null'
+          assert "disable removes our floor"    '[.permissions.deny[]|select(startswith("Bash(ha "))]==[]'
           assert "disable removes our hook"     '[.hooks.PreToolUse[]?|select((.hooks[]?.command)=="'"$H"'")]|length==0'
           assert "disable keeps user hook"      '[.hooks.PreToolUse[]?|select((.hooks[]?.command)=="/usr/local/bin/user-audit.sh")]|length==1'
           # unattended_mode is stamped into the policy file so the hook can

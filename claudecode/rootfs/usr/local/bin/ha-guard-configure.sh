@@ -47,18 +47,25 @@ DEFAULT_CONFIRM='["homeassistant.restart","hassio.supervisor_restart"]'
 # SCOPE, honestly: permissions.deny rules are literal command-PREFIX matches, so
 # this floor can only cover the `ha` CLI, and only the block-tier verbs (never
 # `ha core restart`, which is confirm-tier and legitimate with a human OK). It
-# does NOT cover a curl to the Supervisor API, nor leading global flags
-# (`ha --raw core stop`). Those rely on the hook, which reads structured
-# arguments. The floor lists the documented cobra aliases for each verb
-# (`ha ha`/`ha homeassistant`/`ha home-assistant` for core, `ha ho` for host,
-# `ha su`/`ha super` for supervisor, `ha hassos` for os) so the most obvious
-# spellings are covered even without the hook.
-DENY_FLOOR='["Bash(ha core stop:*)","Bash(ha ha stop:*)","Bash(ha homeassistant stop:*)","Bash(ha home-assistant stop:*)","Bash(ha host reboot:*)","Bash(ha ho reboot:*)","Bash(ha host shutdown:*)","Bash(ha ho shutdown:*)","Bash(ha os update:*)","Bash(ha hassos update:*)"]'
+# does NOT cover a curl to the Supervisor API, nor global options
+# (`ha --raw-json core stop`). Those rely on the hook. The floor lists every name
+# the `ha` CLI accepts for a group and for its commands (`ha ho restart` is
+# `ha host reboot`), so the plain spellings are covered even without the hook.
+# The hook has the same names in its patterns, and CI asks the `ha` program for
+# all of them and tries both. Dropping a name here later would not remove its
+# rule from existing settings files.
+deny_floor() {
+  printf 'Bash(ha %s:*)\n' \
+    {core,ha,homeassistant,home-assistant}' stop' \
+    {host,ho}' '{reboot,restart,rb,shutdown,sh} \
+    {os,hassos}' '{update,upgrade,downgrade,up,down} | jq -Rnc '[inputs]'
+}
 
 if ! command -v jq >/dev/null 2>&1; then
   echo '[WARN] jq unavailable; privileged-action guard not configured'
   exit 0
 fi
+DENY_FLOOR="$(deny_floor)"
 
 # Resolve options with defaults.
 # `.guard_privileged_actions // true` is WRONG: jq's // treats a literal false

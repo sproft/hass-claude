@@ -72,6 +72,10 @@ BUILTIN_CONFIRM="homeassistant.restart hassio.supervisor_restart guard.tamper_se
 # address on the add-on network; and a shell variable holding the base URL.
 _API_AUTHORITY='(https?://[^[:space:]]*|supervisor|hassio|172\.30\.32\.2|[$]\{?[a-z_][a-z0-9_]*\}?)'
 
+# Global options of the `ha` CLI. They can stand on either side of the command
+# group (`ha --no-progress core stop`, `ha core --no-progress stop`).
+_HA_OPTIONS='([[:space:]]+--[a-z-]+([= ][^[:space:]]+)?)*'
+
 # Invocation of the `ha` CLI, up to but not including its command group. The
 # `ha` must sit at a command position -- the start of the command, or right
 # after a shell separator (; & | ( ) { } or a backtick) -- so the same verb
@@ -82,15 +86,17 @@ _API_AUTHORITY='(https?://[^[:space:]]*|supervisor|hassio|172\.30\.32\.2|[$]\{?[
 # shell_code() below supplies one on every line of a script and after words like
 # `then` or `timeout 60`. The cost is that `ha` reached only through another
 # program (`sh -c '...'`, `xargs ha ...`) is missed, which this app never needs
-# and the MCP path and deny floor still cover for the direct forms. Global flags
-# may sit between the binary and the command group (`ha --no-progress core
-# stop`), so they are skipped here. In front of the binary, variable assignments
-# and its path are (`SUPERVISOR_TOKEN=$T /usr/local/bin/ha core stop`).
-_HA_CLI='(^|[|;&(){}`])[[:space:]]*([a-z_][a-z0-9_]*=[^[:space:]]*[[:space:]]+)*([^[:space:]|;&(){}<>=]*/)?ha([[:space:]]+--[a-z-]+([= ][^[:space:]]+)?)*[[:space:]]+'
+# and the MCP path and deny floor still cover for the direct forms. Skipped here
+# are global options and, in front of the binary, variable assignments and its
+# path (`SUPERVISOR_TOKEN=$T /usr/local/bin/ha core stop`).
+_HA_CLI='(^|[|;&(){}`])[[:space:]]*([a-z_][a-z0-9_]*=[^[:space:]]*[[:space:]]+)*([^[:space:]|;&(){}<>=]*/)?ha'"$_HA_OPTIONS"'[[:space:]]+'
 # The CLI's command groups carry documented cobra aliases, so `ha ha stop`,
 # `ha homeassistant stop`, `ha su restart`, `ha ho reboot` and `ha hassos update`
-# are all real spellings of the same operations. Matching only the canonical
-# name left every alias unguarded, including past the settings deny floor.
+# are all real spellings of the same operations. The commands have aliases as
+# well: `ha host restart` reboots the machine, `ha os upgrade` updates the OS.
+# Matching only the canonical names left every alias unguarded, including past
+# the settings deny floor (DENY_FLOOR in ha-guard-configure.sh), which has to
+# list the same names. CI asks the `ha` program for all of them and tries both.
 _HA_CORE='(core|homeassistant|home-assistant|ha)'
 _HA_HOST='(host|ho)'
 _HA_SUPERVISOR='(supervisor|super|su)'
@@ -219,6 +225,10 @@ derive_bash_actions() {
   # config mount and working directory) is never read as a Supervisor call.
   _api() { [ "$has_http" = true ] && _m "$_API_AUTHORITY$1"'([^[:alnum:]_.-]|$)'; }
 
+  # A command of the `ha` CLI. $1 is its group, $2 the command, both with all
+  # their names.
+  _ha() { _m "$_HA_CLI$1${_HA_OPTIONS}[[:space:]]+$2([^[:alnum:]_]|\$)"; }
+
   # A bashio helper call. The HA base image ships bashio and every add-on script
   # uses it; these are single tokens with no URL and no `ha ` prefix, e.g.
   # `bashio::core.stop`.
@@ -238,15 +248,15 @@ ${d}.${s}"
 
   # Restart Core. Confirmation tier, not a block: a restart is sometimes
   # genuinely needed, it just needs a human to know it is coming. Every verb here
-  # matches the `ha` CLI (with its documented cobra aliases and any leading
-  # global flags), the /core|/homeassistant REST path, and the bashio helper.
-  { _m "$_HA_CLI$_HA_CORE"'[[:space:]]+restart([^[:alnum:]_]|$)' \
+  # matches the `ha` CLI (under all its names, with or without global options),
+  # the /core|/homeassistant REST path, and the bashio helper.
+  { _ha "$_HA_CORE" '(restart|reboot)' \
     || _api '/(core|homeassistant)/restart' \
     || _bashio 'core\.restart'; } && out="$out
 homeassistant.restart"
   # Stop Core -- the second half of the sequence that left the reporter's system
   # needing a power cycle.
-  { _m "$_HA_CLI$_HA_CORE"'[[:space:]]+stop([^[:alnum:]_]|$)' \
+  { _ha "$_HA_CORE" stop \
     || _api '/(core|homeassistant)/stop' \
     || _bashio 'core\.stop'; } && out="$out
 supervisor.core_stop"
@@ -265,23 +275,24 @@ supervisor.core_stop"
   fi
   [ "$watchdog_off" = true ] && out="$out
 supervisor.watchdog_disable"
-  # Reboot / shut down the host (ha CLI + aliases, Supervisor API, or bashio).
-  { _m "$_HA_CLI$_HA_HOST"'[[:space:]]+reboot([^[:alnum:]_]|$)' \
+  # Reboot / shut down the host (ha CLI, Supervisor API, or bashio). `ha host
+  # update` is another name for the harmless `reload`, so it is not matched.
+  { _ha "$_HA_HOST" '(reboot|restart|rb)' \
     || _api '/host/reboot' \
     || _bashio 'host\.reboot'; } && out="$out
 hassio.host_reboot"
-  { _m "$_HA_CLI$_HA_HOST"'[[:space:]]+shutdown([^[:alnum:]_]|$)' \
+  { _ha "$_HA_HOST" '(shutdown|sh)' \
     || _api '/host/shutdown' \
     || _bashio 'host\.shutdown'; } && out="$out
 hassio.host_shutdown"
   # Stop / restart the Supervisor (governed as one id). `reload` is a distinct,
   # harmless refresh and is deliberately NOT matched here.
-  { _m "$_HA_CLI$_HA_SUPERVISOR"'[[:space:]]+(restart|stop)([^[:alnum:]_]|$)' \
+  { _ha "$_HA_SUPERVISOR" '(restart|reboot|stop)' \
     || _api '/supervisor/(restart|stop)' \
     || _bashio 'supervisor\.restart'; } && out="$out
 hassio.supervisor_restart"
-  # OS / host update (ha CLI + hassos alias, or Supervisor API).
-  { _m "$_HA_CLI$_HA_OS"'[[:space:]]+update([^[:alnum:]_]|$)' \
+  # OS update (ha CLI, or Supervisor API).
+  { _ha "$_HA_OS" '(update|upgrade|downgrade|up|down)' \
     || _api '/os/update'; } && out="$out
 hassio.os_update"
 
