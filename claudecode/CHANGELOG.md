@@ -24,6 +24,10 @@ All notable changes to this project will be documented in this file.
 ### Notes
 - If your claude.ai organization delivers managed settings of its own, Claude Code uses those and ignores the file in the image. The guard then depends on its registration in the user `settings.json`, as it did before this release.
 
+### Documentation
+- The README explains the login step better. It says to click the link, what the browser's warning means, that "c to copy" does not work in the web terminal, and how to copy the link with the mouse instead. It also covers the question whether you trust the folder, where "No, exit" is preselected.
+- The install steps use the current button name (**Install app**). They no longer say that the sidebar entry appears by itself: it has to be turned on with **Show in sidebar**.
+
 ### CI
 - A new step runs the real CLI against a mock API, in unattended mode, with hooks disabled in the project settings, and checks that a Core stop is still refused. A control run without the managed file checks that the same call gets through there, and a third run checks that a crashing guard refuses the call.
 - A new step starts the real CLI interactively with the settings a default boot leaves behind and checks that it asks before it writes a file, so the next change of Claude Code's default does not go unnoticed.

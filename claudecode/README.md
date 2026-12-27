@@ -26,13 +26,13 @@ Three things to know before you start:
 
 ## Install
 
-1. In Home Assistant, go to **Settings → Apps → App Store**.
+1. In Home Assistant, go to **Settings → Apps** and click **Install app**.
 2. Open the three-dot menu (top right) → **Repositories**, and add:
    `https://github.com/sproft/hass-claude`
 3. Find **Claude Code** in the store and click **Install**.
 4. Click **Start**.
 
-The first start takes a minute or two while the app sets itself up. Once it is running, a **Claude Code** entry with a brain icon appears in your sidebar. The **Open Web UI** button on the app page goes to the same place.
+The first start takes a minute or two while the app sets itself up. Once it is running, click **Open Web UI** on the app page. If you want a **Claude Code** entry with a brain icon in your sidebar, turn on **Show in sidebar** on the same page.
 
 What opens is a **terminal**, not a chat box. That is expected.
 
@@ -48,16 +48,19 @@ In the terminal, type this and press Enter:
 c
 ```
 
-**The first time, Claude asks you a few setup questions** before anything else. They are text menus, so the mouse will not work: move with the **up and down arrow keys** and press **Enter** to choose. It asks you to pick a colour theme, to confirm you trust the files in this folder (yes, it is your own configuration), and how you want to sign in. Choose the Claude account option if you have a Pro or Max subscription, or the API option if you are using credits.
+**The first time, Claude asks you a few setup questions** before anything else. They are text menus, so the mouse will not work: move with the **up and down arrow keys** and press **Enter** to choose. First you pick a colour theme, then how you want to sign in. Choose the Claude account option if you have a Pro or Max subscription, or the Anthropic Console option if you are using API credits.
 
-Then it prints a long login URL. This is the step people most often get stuck on, so:
+Then it shows a login link. This is the step people most often get stuck on, so:
 
-1. **Zoom your browser out** (`Ctrl` and `-`) until the whole URL sits on one line. If it is wrapped across lines you will copy a broken link.
-2. **Click the link.** It opens in a new tab.
-3. Sign in and **copy the code** it gives you.
-4. Click back on the terminal and **paste it**. Normal `Ctrl+V` works by default.
+1. **Click the link.** Your browser asks whether you want to navigate to it and warns that it could be dangerous. That warning is normal here. Check that the address starts with `https://claude.ai/`, or with `https://platform.claude.com/` if you use API credits, and click **OK**. The login page opens in a new tab.
+2. Sign in and **copy the code** it gives you.
+3. Click back on the terminal, **paste the code** with `Ctrl+V` and press Enter.
 
-**If Claude then offers to make auto mode your default, choose "No, keep manual mode" for now**, so that it asks before it changes anything. Yes is already selected, so move down with the arrow key first. [Working safely](#working-safely) explains the difference.
+**Ignore the "c to copy" hint on that screen.** Claude says "Copied!" when you press it, but the link never reaches your browser. If you want to copy the link, hold the left mouse button and drag over it. That copies it right away, so you do not need `Ctrl+C`.
+
+**After you sign in, Claude asks whether you trust this folder.** It is your own configuration, so choose "Yes, I trust this folder". "No, exit" is already selected, so move down with the arrow key first.
+
+**If it also offers to make auto mode your default, choose "No, keep manual mode" for now**, so that it asks before it changes anything. Yes is already selected, so move down first here, too. [Working safely](#working-safely) explains the difference.
 
 Your credentials are saved, so this is a one-time step. They live inside your configuration folder, which means **they are included in your Home Assistant backups**. Treat a backup as containing your Claude login.
 
@@ -278,13 +281,13 @@ On machines with little RAM, leave `auto_update_claude` off and update by hand n
 
 ## Troubleshooting
 
-### I cannot paste the login code, or I get a "400" error
+### I cannot open the login link or paste the code, or I get a "400" error
 
-The code is long and easy to break.
-
-- The URL wrapped across lines and you copied part of it. Zoom out (`Ctrl` and `-`) until it fits on one line, then click it.
-- The code expired. Run `c` again for a fresh one.
-- If you turned on `session_persistence`, tmux intercepts pasting. Use `Shift+Insert` or middle-click, not `Ctrl+V`.
+- **No page opens when you click the link.** Your browser may have blocked the new tab. Allow pop-ups for Home Assistant, or drag over the link with the mouse to copy it and paste it into a new tab yourself.
+- **The login page shows an error.** Part of the link may be missing, because it runs over two lines in a narrow window. Zoom out (`Ctrl` and `-`) until it fits on one line, then click or copy it again.
+- **Claude says "Copied!", but you paste something else.** The "c to copy" shortcut does not work in this terminal. Copy the link with the mouse.
+- **The code is refused.** Make sure you copied all of it. It also expires, so run `c` again for a fresh one.
+- **You turned on `session_persistence`.** Then tmux intercepts copying and pasting. Hold `Ctrl+Shift` while you drag over the link, and paste with `Shift+Insert` or a middle-click, not `Ctrl+V`.
 
 ### The app is killed while starting, or `claude` prints only "Killed"
 
