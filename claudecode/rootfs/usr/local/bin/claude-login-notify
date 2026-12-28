@@ -270,7 +270,11 @@ async def sign_in(ws, services, env, timeout):
             await asyncio.to_thread(
                 notify, services, "Sign in to Claude",
                 "Tap to open the sign-in page. Approve, then copy the code it shows.",
-                {"url": url, "tag": "claude_login_link"})
+                # iOS opens `url` on tap, Android opens `clickAction`. The Android
+                # key is untested (no Android device to try it on); it follows
+                # the companion app docs:
+                # https://companion.home-assistant.io/docs/notifications/notifications-basic
+                {"url": url, "clickAction": url, "tag": "claude_login_link"})
             await asyncio.to_thread(
                 notify, services, "Enter your Claude code",
                 "After approving, long-press this, paste the code, tap Submit.",

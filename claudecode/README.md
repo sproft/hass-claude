@@ -240,7 +240,7 @@ Copying the sign-in link out of the terminal is awkward on a phone, and the Home
 2. A second notification, **Enter your Claude code**, stays on your screen. Long-press (or pull down) the notification, paste the code into the box and tap **Submit**.
 3. A last notification says whether the sign-in worked.
 
-You can also run it by hand at any time with `claude-login-notify` in the terminal. It only listens for the code while a sign-in is running and never stores or logs the code itself (Home Assistant's recorder may still keep the notification event, like any other event). Only one sign-in runs at a time, and if the connection to Home Assistant drops during a sign-in you get a failure notification straight away. It works on the iOS companion app (the text box is an actionable notification, so the Android app may behave differently).
+You can also run it by hand at any time with `claude-login-notify` in the terminal. It only listens for the code while a sign-in is running and never stores or logs the code itself (Home Assistant's recorder may still keep the notification event, like any other event). Only one sign-in runs at a time, and if the connection to Home Assistant drops during a sign-in you get a failure notification straight away. It works on the iOS companion app. Android should work too, going by the companion app's documentation, but nobody has tested it yet.
 
 ## Keeping your session alive
 
