@@ -20,6 +20,10 @@ If the websocket cannot be set up, nothing is sent and the helper fails
 straight away; if it drops during a sign-in, the sign-in ends with a failure
 notification. Only one sign-in runs at a time.
 
+A sign-in started by hand keeps running when the terminal closes. On a phone
+that is the normal case: tapping the link leaves the Home Assistant app, which
+closes the web terminal before the code can be submitted.
+
 Usage:
   claude-login-notify [--notify SERVICES] [--if-signed-out] [--timeout SECONDS]
                       [--config-dir DIR]
@@ -45,6 +49,7 @@ import json
 import os
 import pty
 import re
+import signal
 import struct
 import subprocess
 import sys
@@ -99,13 +104,15 @@ def parse_services(value):
 def notify(services, title, message, data=None):
     """Send to every device. A device that fails does not stop the others."""
     sent = 0
-    for service in services:
+    for number, service in enumerate(services, 1):
         try:
             ha_post(f"services/notify/{service}",
                     {"title": title, "message": message, "data": data or {}})
             sent += 1
         except Exception as exc:
-            print(f"Could not notify {service}: {exc}", file=sys.stderr)
+            # No service name here: boot output goes to the app's log, and the
+            # names are often people's names.
+            print(f"Could not notify device {number} of {len(services)}: {exc}", file=sys.stderr)
     if not sent:
         raise RuntimeError("No notification could be sent to any device")
 
@@ -152,6 +159,16 @@ def default_service():
         return ""
 
 
+def survive_hangup():
+    """Keep running when the terminal closes, with output going nowhere."""
+    def on_hangup(*_):
+        null = os.open(os.devnull, os.O_RDWR)
+        for fd in (0, 1, 2):
+            os.dup2(null, fd)
+        os.close(null)
+    signal.signal(signal.SIGHUP, on_hangup)
+
+
 async def main():
     ap = argparse.ArgumentParser(description="Sign in to Claude through phone notifications")
     ap.add_argument("--notify")
@@ -196,6 +213,8 @@ async def main():
 
     if a.if_signed_out and signed_in(env):
         return 0
+
+    survive_hangup()
 
     # Set up the websocket before anything else, so a Home Assistant problem
     # fails here, before any notification goes out.
@@ -255,6 +274,7 @@ async def sign_in(ws, services, env, timeout):
     proc = subprocess.Popen(
         ["claude", "auth", "login", "--claudeai"],
         stdin=slave, stdout=slave, stderr=slave, env=env, close_fds=True,
+        start_new_session=True,  # out of reach of the terminal's hangup
     )
     os.close(slave)
 

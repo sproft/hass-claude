@@ -234,13 +234,13 @@ You must be signed in with a Claude subscription. Until you are, the command exi
 
 ### Signing in from your phone
 
-Copying the sign-in link out of the terminal is awkward on a phone, and the Home Assistant app's web view often will not let you select it. Set `login_notify_service` to your phone's notify service without the `notify.` prefix, for example `mobile_app_my_phone`. To see the exact names, run `claude-login-notify --list` in the terminal. Once `remote_control` is on or this option is set, the app's **Log** tab also lists them on every start. To notify several devices, separate the names with commas (`mobile_app_my_phone,mobile_app_my_tablet`); each gets the notifications, and a code submitted from any of them is used. Then, whenever Claude is signed out as the app starts:
+Copying the sign-in link out of the terminal is awkward on a phone, and the Home Assistant app's web view often will not let you select it. Set `login_notify_service` to your phone's notify service without the `notify.` prefix, for example `mobile_app_my_phone`. To see the exact names, run `claude-login-notify --list` in the terminal. The app's log does not show them, because they are often people's names. To notify several devices, separate the names with commas (`mobile_app_my_phone,mobile_app_my_tablet`); each gets the notifications, and a code submitted from any of them is used. Then, whenever Claude is signed out as the app starts:
 
 1. A notification titled **Sign in to Claude** arrives. Tap it to open the sign-in page in your phone's browser, approve, and copy the code.
 2. A second notification, **Enter your Claude code**, stays on your screen. Long-press (or pull down) the notification, paste the code into the box and tap **Submit**.
 3. A last notification says whether the sign-in worked.
 
-You can also run it by hand at any time with `claude-login-notify` in the terminal. It only listens for the code while a sign-in is running and never stores or logs the code itself (Home Assistant's recorder may still keep the notification event, like any other event). Only one sign-in runs at a time, and if the connection to Home Assistant drops during a sign-in you get a failure notification straight away. It works on the iOS companion app. Android should work too, going by the companion app's documentation, but nobody has tested it yet.
+You can also run it by hand at any time with `claude-login-notify` in the terminal. It only listens for the code while a sign-in is running and never stores or logs the code itself (Home Assistant's recorder may still keep the notification event, like any other event). Only one sign-in runs at a time. It keeps running if the terminal closes, for example when you leave the Home Assistant app to open the link, and if the connection to Home Assistant drops during a sign-in you get a failure notification straight away. It works on the iOS companion app. Android should work too, going by the companion app's documentation, but nobody has tested it yet.
 
 ## Keeping your session alive
 

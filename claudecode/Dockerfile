@@ -402,21 +402,11 @@ CMD ["/bin/bash", "-c", "\
   else \
     COLORS='background=#eff1f5,foreground=#4c4f69,cursor=#dc8a78'; \
   fi && \
-  if [ \"$REMOTE_CONTROL\" = \"true\" ] || [ -n \"$LOGIN_NOTIFY\" ]; then \
-    ( for i in 1 2 3 4 5 6; do \
-        NAMES=$(timeout 20 claude-login-notify --list 2>/dev/null | sed -n 's/^  //p' | tr '\n' ',' | sed 's/,$//'); \
-        [ -n \"$NAMES\" ] && break; sleep 10; \
-      done; \
-      if [ -n \"$NAMES\" ]; then \
-        echo \"[INFO] Mobile app notify services you can use for login_notify_service (comma-separate to use several): $NAMES\"; \
-        if [ -z \"$LOGIN_NOTIFY\" ]; then echo '[INFO] login_notify_service is empty - copy one of the names above into it (separate several with commas) to get sign-in links on your phone'; fi; \
-      else \
-        echo '[WARN] Could not list mobile app notify services (Home Assistant not ready, or no companion app registered)'; \
-      fi ) & \
-  fi && \
   if [ -n \"$LOGIN_NOTIFY\" ]; then \
-    echo \"[INFO] login_notify_service set - if Claude is signed out, the sign-in link goes to: $LOGIN_NOTIFY\"; \
+    echo '[INFO] login_notify_service set - if Claude is signed out, a sign-in link is sent to your phone'; \
     ( claude-login-notify --if-signed-out --notify \"$LOGIN_NOTIFY\" || echo '[WARN] claude-login-notify did not finish a sign-in' ) & \
+  elif [ \"$REMOTE_CONTROL\" = \"true\" ]; then \
+    echo '[INFO] login_notify_service is empty - to get sign-in links on your phone, run claude-login-notify --list in the terminal and copy a name from there into the option'; \
   fi && \
   if [ \"$REMOTE_CONTROL\" = \"true\" ]; then \
     if [ \"$UNATTENDED_MODE\" = \"true\" ]; then \
