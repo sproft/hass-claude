@@ -2,6 +2,19 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.2.86] - 2026-12-30
+
+### Fixed
+- **App updates could keep an old hass-mcp.** hass-mcp is the program that connects Claude to Home Assistant. Home Assistant builds this app on your machine and reuses every build step that has not changed, and the step that installs hass-mcp had not changed since May. An update of the app could therefore keep the hass-mcp of an earlier build. The step now names a version, so this update installs hass-mcp again, and everyone gets the version that CI has tested. The update takes longer than usual because of that.
+- **With an old hass-mcp, a malformed service name could get past the guard.** hass-mcp 0.6.1 and older put the name of a service into a URL without checking it. With other characters in the name, as in `stop?x=1`, the guard did not recognise the call, but Home Assistant received a normal stop call. The Supervisor could be reached in the same way, for example to reboot the host. Newer versions of hass-mcp refuse such names, and every install now has one of them. The guard refuses them as well in `call_service_tool`, the tool it checks, and no longer depends on hass-mcp there.
+
+### Changed
+- Every install now has hass-mcp 0.12.0. If yours was older, Claude gets new tools, for example for editing dashboards. The same permission rules apply to them as to the other tools. Claude can no longer toggle a cover such as a garage door and has to say whether to open or close it.
+
+### CI
+- The guard hook step covers service names with other characters in them, a call without a domain, and names in capitals.
+- The hass-mcp step sends such names through both tools that call services and checks that none of them reaches a stand-in for Home Assistant.
+
 ## [1.2.85] - 2026-12-27
 
 ### Fixed

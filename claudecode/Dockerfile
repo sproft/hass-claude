@@ -59,8 +59,11 @@ RUN case "${BUILD_ARCH}" in \
 # writable under the AppArmor profile and persists across restarts (issue #13).
 RUN NPM_CONFIG_PREFIX=/opt/npm-global npm install -g @anthropic-ai/claude-code
 
-# Install hass-mcp for Home Assistant integration
-RUN pip3 install --no-cache-dir --break-system-packages hass-mcp
+# Install hass-mcp for Home Assistant integration.
+# Pinned, so that every install has the version CI has tested. The Supervisor
+# builds the image on the user's machine and reuses the steps that have not
+# changed. Without a version here, an update of the app can keep an old hass-mcp.
+RUN pip3 install --no-cache-dir --break-system-packages hass-mcp==0.12.0
 
 # Install mbpoll (Modbus command line tool) from source.
 # Pinned to v1.5.4 — building from a moving `main` is a supply-chain risk.
