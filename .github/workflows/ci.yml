@@ -6,6 +6,19 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
+  # For ci-weekly.yml, which also says why there is no schedule here.
+  workflow_call:
+    inputs:
+      strict:
+        description: Fail where CI otherwise only warns that a check got no result
+        type: boolean
+        default: false
+
+env:
+  # Some checks rely on what a program prints and get no result when that
+  # changes. This is a warning on a pull request, which did not cause it, and an
+  # error in the weekly run, where nobody would read a warning.
+  NO_RESULT: ${{ inputs.strict && 'error' || 'warning' }}
 
 jobs:
   lint:
@@ -157,6 +170,9 @@ jobs:
         uses: docker/setup-buildx-action@v3
 
       - name: Build app image
+        # Without a layer cache on purpose. The Dockerfile downloads the latest
+        # Claude Code and `ha` CLI, and a cached layer would keep testing the
+        # versions from the day it was made.
         uses: docker/build-push-action@v5
         with:
           context: claudecode
@@ -168,8 +184,6 @@ jobs:
           build-args: |
             BUILD_FROM=ghcr.io/home-assistant/amd64-base-python:3.13-alpine3.21
             BUILD_ARCH=amd64
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
 
       - name: Expected tools are installed
         run: |
@@ -732,7 +746,8 @@ jobs:
           printf '%s\n' "$WITH_SANDBOX" | head -5
           REFUSAL='cannot be used with root'
           if ! printf '%s' "$CONTROL" | grep -qi "$REFUSAL"; then
-            echo "::warning::root-refusal control did not fire; the CLI has changed shape and the IS_SANDBOX assertion was skipped"
+            echo "::$NO_RESULT::root-refusal control did not fire; the CLI has changed shape and the IS_SANDBOX assertion was skipped"
+            [ "$NO_RESULT" = warning ] || exit 1
           elif printf '%s' "$WITH_SANDBOX" | grep -qi "$REFUSAL"; then
             echo "::error::IS_SANDBOX=1 no longer suppresses the root refusal; unattended_mode is broken on this CLI ($(cat smoke/cli-version.txt))"
             exit 1
@@ -849,6 +864,17 @@ jobs:
           expect "call_service homeassistant.restart" '{"tool_name":"mcp__homeassistant__call_service_tool","tool_input":{"domain":"homeassistant","service":"restart"}}' ask
           expect "call_service light.turn_on (safe)"  '{"tool_name":"mcp__homeassistant__call_service_tool","tool_input":{"domain":"light","service":"turn_on"}}'         allow
           expect "restart_ha tool"                    '{"tool_name":"mcp__homeassistant__restart_ha","tool_input":{}}'                                                     ask
+          # hass-mcp puts the two names into the path of a URL, so with other
+          # characters in them the call can reach another service than the one
+          # the guard looks up, or the Supervisor itself.
+          service() { jq -cn --arg d "$1" --arg s "$2" '{tool_name: "mcp__homeassistant__call_service_tool", tool_input: {domain: $d, service: $s}}'; }
+          expect "call_service with a query"          "$(service homeassistant 'stop?x=1')"                     deny
+          expect "call_service with a fragment"       "$(service homeassistant 'stop#x')"                       deny
+          expect "call_service with a path"           "$(service light/../homeassistant stop)"                  deny
+          expect "call_service to the Supervisor"     "$(service ../../../host reboot)"                         deny
+          expect "call_service without a domain"      "$(service '' ../../services/homeassistant/stop)"         deny
+          expect "call_service stop in capitals"      "$(service HomeAssistant STOP)"                           deny
+          expect "call_service with a digit (safe)"   "$(service notify mobile_app_pixel_8)"                    allow
           expect "bash ha host reboot"                '{"tool_name":"Bash","tool_input":{"command":"ha host reboot"}}'                                                     deny
           expect "bash watchdog disable curl"         '{"tool_name":"Bash","tool_input":{"command":"curl -X POST http://supervisor/homeassistant/options -d {\"watchdog\": false}"}}' deny
           expect "bash ha core logs (safe)"           '{"tool_name":"Bash","tool_input":{"command":"ha core logs | tail -100"}}'                                          allow
@@ -951,6 +977,13 @@ jobs:
             case "$why" in
               *"$phrase"*) echo "PASS deny reason contains: $phrase" ;;
               *) echo "::error::deny reason is missing '$phrase' (got: $why)"; exit 1 ;;
+            esac
+          done
+          mwhy="$(run_hook "$(service homeassistant 'stop?x=1')" | jq -r '.hookSpecificOutput.permissionDecisionReason')"
+          for phrase in "letters, digits and underscores" "do NOT hand the user"; do
+            case "$mwhy" in
+              *"$phrase"*) echo "PASS malformed-name reason contains: $phrase" ;;
+              *) echo "::error::malformed-name reason is missing '$phrase' (got: $mwhy)"; exit 1 ;;
             esac
           done
           # --- Unattended promotion (issue #39 follow-up): while unattended,
@@ -1150,11 +1183,110 @@ jobs:
           deny os update
           LIST
           # Six means that no aliases were found, so the help looks different now.
-          [ "$total" -gt 6 ] || echo "::warning::could not read the aliases from the help of the ha CLI"
+          if [ "$total" -le 6 ]; then
+            echo "::$NO_RESULT::could not read the aliases from the help of the ha CLI"
+            [ "$NO_RESULT" = warning ] || exit 1
+          fi
           EOF
-          docker run --rm --network none \
+          docker run --rm --network none -e NO_RESULT \
             -v "$PWD/smoke/guard-names.sh:/names.sh:ro" \
             --entrypoint /bin/bash hass-claude-test:amd64 /names.sh
+
+      - name: hass-mcp has the tools and checks the app relies on
+        run: |
+          set -euo pipefail
+          # The guard knows two tools of hass-mcp by name, and the boot script
+          # pre-approves others. If a newer hass-mcp renames one of the two, or
+          # an argument the guard reads, the calls go past the guard. The guard
+          # does not see `entity_action` at all, so hass-mcp has to refuse a
+          # name that turns one service call into another. Start it with the URL
+          # the boot script sets and a token as long as the Supervisor's, ask it
+          # for its tools, and look at what reaches a stand-in for Home
+          # Assistant.
+          mkdir -p smoke
+          cat > smoke/mcp-tools.py <<'EOF'
+          import json, subprocess, sys, threading
+          from http.server import BaseHTTPRequestHandler, HTTPServer
+          from importlib.metadata import version
+
+          arrived = []
+
+          class HomeAssistant(BaseHTTPRequestHandler):
+              def do_POST(self):
+                  arrived.append(self.path)
+                  self.rfile.read(int(self.headers["Content-Length"]))
+                  self.send_response(200)
+                  self.send_header("Content-Length", "2")
+                  self.end_headers()
+                  self.wfile.write(b"[]")
+
+              def log_message(self, *args):
+                  pass
+
+          stand_in = HTTPServer(("127.0.0.1", 80), HomeAssistant)
+          threading.Thread(target=stand_in.serve_forever, daemon=True).start()
+          server = subprocess.Popen(["timeout", "60", "hass-mcp"], text=True,
+                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+
+          def fail(text):
+              print(f"::error::hass-mcp {version('hass-mcp')}: {text}")
+              sys.exit(1)
+
+          def send(message):
+              print(json.dumps({"jsonrpc": "2.0", **message}), file=server.stdin, flush=True)
+
+          def ask(id, method, params):
+              send({"id": id, "method": method, "params": params})
+              for line in server.stdout:
+                  answer = json.loads(line)
+                  if answer.get("id") == id:
+                      return answer["result"]
+              fail(f"it ended without an answer to {method}")
+
+          ask(1, "initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
+                                "clientInfo": {"name": "ci", "version": "1"}})
+          send({"method": "notifications/initialized"})
+          tools = {tool["name"]: tool["inputSchema"].get("properties", {})
+                   for tool in ask(2, "tools/list", {})["tools"]}
+          names = sys.argv[1:]
+          missing = [name for name in names
+                     if name.removeprefix("mcp__homeassistant__") not in tools]
+          if missing:
+              fail("the app refers to tools it does not have: " + ", ".join(missing))
+          for argument in ("domain", "service"):
+              if argument not in tools["call_service_tool"]:
+                  fail(f"call_service_tool has no argument '{argument}', which the guard reads")
+          print(f"PASS hass-mcp {version('hass-mcp')} has all {len(names)} tools the app refers to")
+
+          def call(tool, **arguments):
+              arrived.clear()
+              ask(3, "tools/call", {"name": tool, "arguments": arguments})
+              return f"{tool} {arguments} arrives as {arrived}"
+
+          for text in (call("call_service_tool", domain="light", service="turn_on"),
+                       call("entity_action", entity_id="light.a", action="on")):
+              if not text.endswith("['/core/api/services/light/turn_on']"):
+                  fail(text)
+          for tool, arguments in (
+              ("call_service_tool", {"domain": "homeassistant", "service": "stop?x=1"}),
+              ("call_service_tool", {"domain": "homeassistant", "service": "stop#x"}),
+              ("call_service_tool", {"domain": "light/../homeassistant", "service": "stop"}),
+              ("call_service_tool", {"domain": "../../../host", "service": "reboot"}),
+              ("call_service_tool", {"domain": "", "service": "../../services/homeassistant/stop"}),
+              ("entity_action", {"entity_id": "homeassistant/stop?x=.a", "action": "on"}),
+              ("entity_action", {"entity_id": "homeassistant/stop#.a", "action": "on"}),
+          ):
+              text = call(tool, **arguments)
+              if arrived:
+                  fail(text)
+          print(f"PASS hass-mcp {version('hass-mcp')} refuses names that would reach another service")
+          EOF
+          names="$(grep -rhoE 'mcp__homeassistant__\w+' claudecode/Dockerfile claudecode/rootfs | sort -u)" \
+            || { echo "::error::found no hass-mcp tool names in the app"; exit 1; }
+          docker run --rm --network none --add-host supervisor:127.0.0.1 \
+            -e HA_URL=http://supervisor/core -e HA_TOKEN="$(printf '%0112d' 0)" \
+            -v "$PWD/smoke/mcp-tools.py:/mcp-tools.py:ro" \
+            --entrypoint python3 hass-claude-test:amd64 /mcp-tools.py $names
 
       - name: Guard refuses when a program it needs dies
         run: |
@@ -1356,7 +1488,8 @@ jobs:
           elif [ "$SHIPPED$BROKEN" = REFUSEDREFUSED ] && [ "$CONTROL" = RAN ]; then
             echo "PASS the guard refuses with hooks disabled in project settings, and when it crashes"
           else
-            echo "::warning::the CLI has changed shape and the guard assertions were skipped"
+            echo "::$NO_RESULT::the CLI has changed shape and the guard assertions were skipped"
+            [ "$NO_RESULT" = warning ] || exit 1
           fi
 
       - name: Claude asks before it edits a file
@@ -1420,5 +1553,7 @@ jobs:
           case "$SHIPPED" in
             ASKED) echo "PASS Claude asks before it writes a file" ;;
             WROTE) echo "::error::with default options Claude writes files without asking"; exit 1 ;;
-            *) echo "::warning::the CLI has changed shape and the approval assertion was skipped" ;;
+            *)
+              echo "::$NO_RESULT::the CLI has changed shape and the approval assertion was skipped"
+              [ "$NO_RESULT" = warning ] || exit 1 ;;
           esac
