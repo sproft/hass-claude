@@ -1,8 +1,8 @@
 name: CI weekly
 
-# Every build of the image downloads the latest Claude Code, hass-mcp and `ha`
-# CLI. A new version of those can break the app or get past the guard without
-# any commit here, so this runs CI once a week as well.
+# A new install downloads the latest Claude Code and `ha` CLI. A new version of
+# those can break the app or get past the guard without any commit here, so this
+# runs CI once a week as well.
 #
 # It is a file of its own because GitHub disables a workflow with a schedule
 # after 60 days without activity in the repository, and a disabled workflow does

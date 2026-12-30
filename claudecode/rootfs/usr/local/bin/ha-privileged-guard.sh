@@ -62,8 +62,9 @@ CONFIG="${HA_GUARD_CONFIG:-/root/.claude/ha-guard.json}"
 # unintended write. tamper_policy (the guard's policy file and its managed
 # settings) is deny-tier; tamper_settings (a Claude Code settings file, the
 # user's or a project's) is confirm-tier so an attended "add a permission rule
-# for me" flow still works.
-BUILTIN_DENY="homeassistant.stop supervisor.core_stop supervisor.watchdog_disable hassio.host_reboot hassio.host_shutdown hassio.os_update guard.tamper_policy"
+# for me" flow still works. guard.malformed_service is internal as well: a
+# service call with a name that no service can have.
+BUILTIN_DENY="homeassistant.stop supervisor.core_stop supervisor.watchdog_disable hassio.host_reboot hassio.host_shutdown hassio.os_update guard.tamper_policy guard.malformed_service"
 BUILTIN_CONFIRM="homeassistant.restart hassio.supervisor_restart guard.tamper_settings"
 
 # The authority part of a URL pointing at the Supervisor API, used by _api()
@@ -375,7 +376,13 @@ case "$tool" in
   *call_service_tool)
     domain="$(field .tool_input.domain)" || exit
     service="$(field .tool_input.service)" || exit
-    [ -n "$domain" ] && [ -n "$service" ] && actions="${domain}.${service}"
+    # hass-mcp puts both into the path of a URL. With a `?`, `#` or `../` in one
+    # of them, the call can reach another service than the one looked up here, or
+    # the Supervisor itself. hass-mcp only refuses that since 0.6.2.
+    case "$domain$service" in
+      *[!A-Za-z0-9_]*) actions="guard.malformed_service" ;;
+      *) [ -n "$domain" ] && [ -n "$service" ] && actions="${domain}.${service}" ;;
+    esac
     ;;
   Bash)
     cmd="$(field .tool_input.command)" || exit
@@ -489,6 +496,8 @@ fi
 if [ "$decision" = "deny" ]; then
   if [ "$matched" = "guard.tamper_policy" ]; then
     reason="Blocked by the Home Assistant privileged-action guard: that file belongs to the guard itself. This app manages it and puts it back on the next start, and editing it directly would change a safety policy without the user's say-so. If the user wants the policy changed, point them at the guard_privileged_actions / disallow_actions / confirm_actions options on the app's Configuration tab. Do NOT try another path or another tool to reach the same file, and do NOT hand the user a shell command, an escape prefix, or any other recipe for bypassing this."
+  elif [ "$matched" = "guard.malformed_service" ]; then
+    reason="Blocked by the Home Assistant privileged-action guard: a domain or service name can only have letters, digits and underscores, like 'light' and 'turn_on'. With anything else in it, the call can reach a different service than the one it names. If that was a slip, send the call again with the plain names. If the guard blocks the action you want, say so plainly and let the user decide. Do NOT try another spelling of it, and do NOT hand the user a shell command, an escape prefix, or any other recipe for bypassing the guard."
   elif [ "$promoted" = "true" ] && [ "$matched" = "guard.tamper_settings" ]; then
     reason="Blocked by the Home Assistant privileged-action guard: unattended_mode is on, and that is a Claude Code settings file, which can weaken or switch off the guard. With nobody present to review a change to it, the edit is refused. Note what you wanted to change and why, and let the user make the edit in an attended session. Do NOT route around this refusal yourself, and do NOT hand the user a shell command, an escape prefix, or any other recipe for bypassing it."
   elif [ "$promoted" = "true" ]; then
