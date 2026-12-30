@@ -63,7 +63,7 @@ RUN NPM_CONFIG_PREFIX=/opt/npm-global npm install -g @anthropic-ai/claude-code
 # Pinned, so that every install has the version CI has tested. The Supervisor
 # builds the image on the user's machine and reuses the steps that have not
 # changed. Without a version here, an update of the app can keep an old hass-mcp.
-RUN pip3 install --no-cache-dir --break-system-packages hass-mcp==0.12.0
+RUN pip3 install --no-cache-dir --break-system-packages hass-mcp==0.12.0 websockets
 
 # Install mbpoll (Modbus command line tool) from source.
 # Pinned to v1.5.4 — building from a moving `main` is a supply-chain risk.
@@ -121,7 +121,8 @@ COPY rootfs/root/.bashrc /root/.bashrc
 # executable so they run under the AppArmor profile (/usr/local/** is ixr).
 COPY rootfs/usr/local/bin/ha-privileged-guard.sh /usr/local/bin/ha-privileged-guard.sh
 COPY rootfs/usr/local/bin/ha-guard-configure.sh /usr/local/bin/ha-guard-configure.sh
-RUN chmod +x /usr/local/bin/ha-privileged-guard.sh /usr/local/bin/ha-guard-configure.sh
+COPY rootfs/usr/local/bin/claude-login-notify /usr/local/bin/claude-login-notify
+RUN chmod +x /usr/local/bin/ha-privileged-guard.sh /usr/local/bin/ha-guard-configure.sh /usr/local/bin/claude-login-notify
 # The same hook, registered in Claude Code's managed settings: `disableAllHooks`
 # in a user, project or local settings file turns off every hook except a
 # managed one. The app cannot write under /etc (AppArmor: /etc/** is r), and the
@@ -259,6 +260,8 @@ CMD ["/bin/bash", "-c", "\
   THEME=$(jq -r '.terminal_theme // \"dark\"' /data/options.json) && \
   SESSION_PERSIST=$(jq -r '.session_persistence // false' /data/options.json) && \
   AUTO_CONTINUE=$(jq -r '.auto_continue // false' /data/options.json) && \
+  REMOTE_CONTROL=$(jq -r 'if .remote_control == true then true else false end' /data/options.json) && \
+  LOGIN_NOTIFY=$(jq -r '.login_notify_service // empty' /data/options.json) && \
   ENABLE_MCP=$(jq -r 'if .enable_mcp == false then false else true end' /data/options.json) && \
   UNATTENDED_MODE=$(jq -r 'if .unattended_mode == true then true else false end' /data/options.json) && \
   if [ \"$UNATTENDED_MODE\" = \"true\" ]; then \
@@ -401,6 +404,22 @@ CMD ["/bin/bash", "-c", "\
     COLORS='background=#1e1e2e,foreground=#cdd6f4,cursor=#f5e0dc'; \
   else \
     COLORS='background=#eff1f5,foreground=#4c4f69,cursor=#dc8a78'; \
+  fi && \
+  if [ -n \"$LOGIN_NOTIFY\" ]; then \
+    echo '[INFO] login_notify_service set - if Claude is signed out, a sign-in link is sent to your phone'; \
+    ( claude-login-notify --if-signed-out --notify \"$LOGIN_NOTIFY\" || echo '[WARN] claude-login-notify did not finish a sign-in' ) & \
+  elif [ \"$REMOTE_CONTROL\" = \"true\" ]; then \
+    echo '[INFO] login_notify_service is empty - to get sign-in links on your phone, run claude-login-notify --list in the terminal and copy a name from there into the option'; \
+  fi && \
+  if [ \"$REMOTE_CONTROL\" = \"true\" ]; then \
+    if [ \"$UNATTENDED_MODE\" = \"true\" ]; then \
+      echo '[ERROR] remote_control was not started because unattended_mode is on: chats from the Claude app would run with no permission prompts. Turn one of the two off and restart the app.'; \
+    else \
+      echo '[INFO] remote_control enabled - starting claude remote-control in tmux session remote-control'; \
+      tmux has-session -t remote-control 2>/dev/null || \
+        tmux new-session -d -s remote-control -c \"$WORK_DIR\" \
+          'while true; do claude remote-control; echo \"[remote-control] exited, retrying in 30s\"; sleep 30; done'; \
+    fi; \
   fi && \
   if [ \"$SESSION_PERSIST\" = \"true\" ]; then \
     if [ \"$AUTO_CONTINUE\" = \"true\" ]; then \

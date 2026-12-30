@@ -221,6 +221,9 @@ jobs:
             check hass-mcp
             check tmux     tmux -V
             check rg       rg --version
+            # Fails when the websockets module is missing, since the helper
+            # imports it before parsing --help.
+            check claude-login-notify claude-login-notify --help
             exit "$failed"
           '
 
@@ -658,6 +661,64 @@ jobs:
           if [ -e smoke/ha-degraded/.claudecode/.defaultmode-before-unattended ]; then
             echo "::error::degraded preflight left the sidecar behind"; exit 1
           fi
+
+      - name: Boot handles remote_control and login_notify_service
+        run: |
+          set -euo pipefail
+          # Probe at the exec point: is the remote-control tmux session up?
+          # The braces keep an earlier boot failure fatal.
+          python3 .github/scripts/extract-boot-script.py > smoke/boot-real-rc.sh
+          sed -E 's#exec ttyd .*$#{ if tmux has-session -t remote-control 2>/dev/null; then echo "[probe] remote-control: up"; else echo "[probe] remote-control: down"; fi; }#' \
+            smoke/boot-real-rc.sh > smoke/boot-rcprobe.sh
+
+          # run_case NAME EXTRA_JSON: boot with the base options plus EXTRA_JSON
+          # merged in, logging to smoke/boot-rc-NAME.log.
+          run_case() {
+            mkdir -p "smoke/data-rc-$1" "smoke/ha-rc-$1/.claudecode"
+            jq -n --argjson extra "$2" '{
+              "enable_mcp": false,
+              "terminal_font_size": 14,
+              "terminal_theme": "dark",
+              "working_directory": "/homeassistant",
+              "session_persistence": false,
+              "auto_update_claude": false,
+              "claude_update_timeout": 300
+            } + $extra' > "smoke/data-rc-$1/options.json"
+            docker run --rm \
+              -v "$PWD/smoke/data-rc-$1:/data:rw" \
+              -v "$PWD/smoke/ha-rc-$1:/homeassistant:rw" \
+              -v "$PWD/smoke/boot-rcprobe.sh:/usr/local/bin/boot-smoke.sh:ro" \
+              --entrypoint /bin/bash \
+              hass-claude-test:amd64 \
+              /usr/local/bin/boot-smoke.sh 2>&1 | tee "smoke/boot-rc-$1.log"
+          }
+
+          # Case 1: defaults. None of the new log lines (in particular, no
+          # notify-service listing, which would put device names in the log),
+          # and no remote-control session.
+          run_case defaults '{}'
+          if grep -E 'remote_control|notify service|login_notify_service|claude-login-notify' smoke/boot-rc-defaults.log; then
+            echo "::error::with the defaults the boot logged remote_control / login_notify_service lines"; exit 1
+          fi
+          grep -qx '\[probe\] remote-control: down' smoke/boot-rc-defaults.log \
+            || { echo "::error::a remote-control session exists with the defaults"; exit 1; }
+
+          # Case 2: remote_control on: the session exists at the exec point.
+          run_case on '{"remote_control": true}'
+          grep -q '\[INFO\] remote_control enabled - starting claude remote-control in tmux session remote-control' smoke/boot-rc-on.log
+          grep -qx '\[probe\] remote-control: up' smoke/boot-rc-on.log \
+            || { echo "::error::remote_control: true did not start the remote-control tmux session"; exit 1; }
+
+          # Case 3: remote_control with unattended_mode is refused: chats from
+          # the Claude app would otherwise run with no permission prompts.
+          run_case unattended '{"remote_control": true, "unattended_mode": true}'
+          grep -q '\[ERROR\] remote_control was not started because unattended_mode is on' smoke/boot-rc-unattended.log \
+            || { echo "::error::remote_control + unattended_mode did not log the refusal"; exit 1; }
+          if grep -q '\[INFO\] remote_control enabled' smoke/boot-rc-unattended.log; then
+            echo "::error::remote_control started although unattended_mode is on"; exit 1
+          fi
+          grep -qx '\[probe\] remote-control: down' smoke/boot-rc-unattended.log \
+            || { echo "::error::a remote-control session exists although unattended_mode is on"; exit 1; }
 
       - name: Claude CLI honors IS_SANDBOX under root (issue #39)
         run: |

@@ -1,0 +1,386 @@
+#!/usr/bin/env python3
+"""Sign in to Claude from a phone, with the link and the code sent as push notifications.
+
+Typing a sign-in link out of a terminal and pasting the code back in is slow
+and often impossible on a phone (the Home Assistant app's web view will not
+let you select the text). This helper does the same sign-in, but:
+
+  1. it starts `claude auth login --claudeai` in a pseudo-terminal,
+  2. sends the sign-in URL to a Home Assistant mobile_app notify service as a
+     tappable notification,
+  3. sends a second notification with a text box ("Enter code"), and
+  4. types whatever you submit in that box into the login prompt.
+
+The submitted text arrives as a `mobile_app_notification_action` event. This
+script subscribes to Home Assistant's websocket, using the app's own
+Supervisor token, only while a sign-in is running, and acts only on the
+CLAUDE_LOGIN_CODE action. The helper never logs or stores the code (Home
+Assistant's recorder may still keep the event, as it does for other events).
+If the websocket cannot be set up, nothing is sent and the helper fails
+straight away; if it drops during a sign-in, the sign-in ends with a failure
+notification. Only one sign-in runs at a time.
+
+A sign-in started by hand keeps running when the terminal closes. On a phone
+that is the normal case: tapping the link leaves the Home Assistant app, which
+closes the web terminal before the code can be submitted.
+
+Usage:
+  claude-login-notify [--notify SERVICES] [--if-signed-out] [--timeout SECONDS]
+                      [--config-dir DIR]
+  claude-login-notify --list
+
+  --notify        one or more notify service names without the `notify.` prefix,
+                  separated by commas, for example
+                  mobile_app_my_phone,mobile_app_my_tablet. Every device gets
+                  the notifications, and a code submitted from any of them is
+                  used. Defaults to the `login_notify_service` app option.
+  --list          print the mobile app notify services this Home Assistant has,
+                  so you can copy the exact names, then exit.
+  --if-signed-out exit quietly, doing nothing, if Claude is already signed in
+                  (used by the boot script).
+  --config-dir    sign in to a separate Claude config folder instead of the
+                  real one (for testing).
+"""
+import argparse
+import asyncio
+import errno
+import fcntl
+import json
+import os
+import pty
+import re
+import signal
+import struct
+import subprocess
+import sys
+import termios
+import urllib.request
+
+import websockets  # installed in the image next to hass-mcp
+
+ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07]*\x07|\r")
+# Only the CLI's sign-in page counts as the link, so a change in what else the
+# CLI prints (auto_update_claude can swap it underneath the app) cannot make
+# the helper send some other URL.
+URL = re.compile(r"https://(?:[a-z0-9-]+\.)*(?:claude\.ai|claude\.com|anthropic\.com)"
+                 r"/oauth/authorize\?[^\s\"'<>]+")
+# Characters a sign-in code can contain (base64url plus the # separator).
+# Anything else, control characters included, is dropped before typing.
+CODE_CHARS = re.compile(r"[^A-Za-z0-9._~#-]")
+MAX_CODE = 512
+LOCK = "/tmp/claude-login-notify.lock"
+SERVICE = re.compile(r"^[a-z0-9_]+$")
+ACTION = "CLAUDE_LOGIN_CODE"
+API = "http://supervisor/core/api"
+WS = "ws://supervisor/core/websocket"
+TOKEN = os.environ.get("SUPERVISOR_TOKEN", "")
+
+
+def ha_post(path, body):
+    req = urllib.request.Request(
+        f"{API}/{path}",
+        data=json.dumps(body).encode(),
+        headers={"Authorization": f"Bearer {TOKEN}", "Content-Type": "application/json"},
+    )
+    urllib.request.urlopen(req, timeout=15).read()
+
+
+def parse_services(value):
+    """Split a comma-separated list of notify service names, validating each."""
+    names = []
+    for part in (value or "").split(","):
+        name = part.strip()
+        if name.startswith("notify."):
+            name = name[len("notify."):]
+        if not name:
+            continue
+        if not SERVICE.match(name):
+            raise ValueError(f"Invalid notify service name: {name!r}")
+        if name not in names:
+            names.append(name)
+    return names
+
+
+def notify(services, title, message, data=None):
+    """Send to every device. A device that fails does not stop the others."""
+    sent = 0
+    for number, service in enumerate(services, 1):
+        try:
+            ha_post(f"services/notify/{service}",
+                    {"title": title, "message": message, "data": data or {}})
+            sent += 1
+        except Exception as exc:
+            # No service name here: boot output goes to the app's log, and the
+            # names are often people's names.
+            print(f"Could not notify device {number} of {len(services)}: {exc}", file=sys.stderr)
+    if not sent:
+        raise RuntimeError("No notification could be sent to any device")
+
+
+def clear(services, tag):
+    for service in services:
+        try:
+            ha_post(f"services/notify/{service}",
+                    {"message": "clear_notification", "data": {"tag": tag}})
+        except Exception:
+            pass
+
+
+def list_services():
+    req = urllib.request.Request(f"{API}/services",
+                                 headers={"Authorization": f"Bearer {TOKEN}"})
+    data = json.load(urllib.request.urlopen(req, timeout=15))
+    names = sorted(name for d in data if d.get("domain") == "notify"
+                   for name in d.get("services", {}) if name.startswith("mobile_app_"))
+    if not names:
+        print("No mobile app notify services found. Is the Home Assistant "
+              "companion app installed and signed in on your phone?")
+        return 1
+    print("Mobile app notify services (use these names, separate several with commas):")
+    for name in names:
+        print(f"  {name}")
+    return 0
+
+
+def signed_in(env):
+    out = subprocess.run(["claude", "auth", "status"], env=env,
+                         capture_output=True, text=True).stdout
+    try:
+        return bool(json.loads(out).get("loggedIn"))
+    except ValueError:
+        return False
+
+
+def default_service():
+    try:
+        with open("/data/options.json", encoding="utf-8") as f:
+            return (json.load(f).get("login_notify_service") or "").strip()
+    except (OSError, ValueError):
+        return ""
+
+
+def survive_hangup():
+    """Keep running when the terminal closes, with output going nowhere."""
+    def on_hangup(*_):
+        null = os.open(os.devnull, os.O_RDWR)
+        for fd in (0, 1, 2):
+            os.dup2(null, fd)
+        os.close(null)
+    signal.signal(signal.SIGHUP, on_hangup)
+
+
+async def main():
+    ap = argparse.ArgumentParser(description="Sign in to Claude through phone notifications")
+    ap.add_argument("--notify")
+    ap.add_argument("--list", action="store_true")
+    ap.add_argument("--if-signed-out", action="store_true")
+    ap.add_argument("--timeout", type=int, default=600)
+    ap.add_argument("--config-dir")
+    a = ap.parse_args()
+
+    if not TOKEN:
+        print("SUPERVISOR_TOKEN is not set; this must run inside the app.", file=sys.stderr)
+        return 2
+    if a.list:
+        return list_services()
+    try:
+        services = parse_services(a.notify or default_service())
+    except ValueError as exc:
+        print(exc, file=sys.stderr)
+        return 2
+    if not services:
+        print("No notify service: pass --notify, run --list to see the names, "
+              "or set the login_notify_service option.", file=sys.stderr)
+        return 2
+
+    env = os.environ.copy()
+    if a.config_dir:
+        os.makedirs(a.config_dir, exist_ok=True)
+        env["CLAUDE_CONFIG_DIR"] = a.config_dir
+    env["BROWSER"] = "true"  # never try to open a browser inside the container
+
+    # One sign-in at a time: a boot run and a manual run waiting together would
+    # both type the same code and could overwrite each other's result.
+    lock = open(LOCK, "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        if exc.errno not in (errno.EAGAIN, errno.EACCES):
+            raise
+        print("Another claude-login-notify sign-in is already running; "
+              "use the notifications it sent.", file=sys.stderr)
+        return 1
+
+    if a.if_signed_out and signed_in(env):
+        return 0
+
+    survive_hangup()
+
+    # Set up the websocket before anything else, so a Home Assistant problem
+    # fails here, before any notification goes out.
+    try:
+        ws = await connect_events()
+    except Exception as exc:
+        print(f"Could not subscribe to Home Assistant events: {exc}", file=sys.stderr)
+        print("Sign-in failed.", flush=True)
+        return 1
+
+    try:
+        ok, reason = await sign_in(ws, services, env, a.timeout)
+    finally:
+        await ws.close()
+
+    try:
+        for tag in ("claude_login_code", "claude_login_link"):
+            await asyncio.to_thread(clear, services, tag)
+        await asyncio.to_thread(
+            notify, services, "Claude sign-in " + ("worked" if ok else "failed"),
+            "You are signed in." if ok else
+            f"{reason} Run claude-login-notify in the terminal to try again.".strip(),
+            {"tag": "claude_login_result"})
+    except Exception as exc:  # notification problems must not hide the real result
+        print(f"Could not send the result notification: {exc}", file=sys.stderr)
+    print("Signed in." if ok else f"Sign-in failed. {reason}".strip(), flush=True)
+    return 0 if ok else 1
+
+
+async def connect_events():
+    """Open the websocket, authenticate, and confirm the event subscription."""
+    ws = await websockets.connect(WS, open_timeout=15)
+    try:
+        await asyncio.wait_for(ws.recv(), 15)  # auth_required
+        await ws.send(json.dumps({"type": "auth", "access_token": TOKEN}))
+        if json.loads(await asyncio.wait_for(ws.recv(), 15)).get("type") != "auth_ok":
+            raise RuntimeError("websocket authentication failed")
+        await ws.send(json.dumps({"id": 1, "type": "subscribe_events",
+                                  "event_type": "mobile_app_notification_action"}))
+        while True:
+            msg = json.loads(await asyncio.wait_for(ws.recv(), 15))
+            if msg.get("id") == 1 and msg.get("type") == "result":
+                break
+        if not msg.get("success"):
+            raise RuntimeError(f"subscribe_events was refused: {msg.get('error')}")
+        return ws
+    except BaseException:
+        await ws.close()
+        raise
+
+
+async def sign_in(ws, services, env, timeout):
+    """Run the CLI sign-in. Returns (ok, reason for a failure)."""
+    master, slave = pty.openpty()
+    # A very wide terminal keeps the sign-in URL on one line.
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 50, 2000, 0, 0))
+    proc = subprocess.Popen(
+        ["claude", "auth", "login", "--claudeai"],
+        stdin=slave, stdout=slave, stderr=slave, env=env, close_fds=True,
+        start_new_session=True,  # out of reach of the terminal's hangup
+    )
+    os.close(slave)
+
+    loop = asyncio.get_running_loop()
+    buf = ""
+    sent = False
+    failure = []
+    background = set()
+
+    async def send_prompts(url):
+        # Runs in a thread so slow notify calls do not block the event loop.
+        try:
+            await asyncio.to_thread(
+                notify, services, "Sign in to Claude",
+                "Tap to open the sign-in page. Approve, then copy the code it shows.",
+                # iOS opens `url` on tap, Android opens `clickAction`. The Android
+                # key is untested (no Android device to try it on); it follows
+                # the companion app docs:
+                # https://companion.home-assistant.io/docs/notifications/notifications-basic
+                {"url": url, "clickAction": url, "tag": "claude_login_link"})
+            await asyncio.to_thread(
+                notify, services, "Enter your Claude code",
+                "After approving, long-press this, paste the code, tap Submit.",
+                {"tag": "claude_login_code",
+                 "push": {"interruption-level": "time-sensitive"},
+                 "actions": [{"action": ACTION, "title": "Enter code",
+                              "behavior": "textInput",
+                              "textInputButtonTitle": "Submit",
+                              "textInputPlaceholder": "Paste code here"}]})
+            print(f"Sent the sign-in link and code box to {len(services)} device(s).", flush=True)
+        except Exception as exc:
+            print(f"Could not send the sign-in notifications: {exc}", file=sys.stderr)
+            failure.append("The sign-in notifications could not be sent.")
+            proc.kill()
+
+    def on_output():
+        nonlocal buf, sent
+        try:
+            chunk = os.read(master, 65536)
+        except OSError:
+            chunk = b""
+        if not chunk:
+            loop.remove_reader(master)
+            return
+        buf += ANSI.sub("", chunk.decode(errors="replace"))
+        if sent:
+            buf = buf[-4096:]
+            return
+        m = URL.search(buf)
+        # only act once the URL is followed by whitespace, so it is complete
+        if m and re.search(re.escape(m.group(0)) + r"\s", buf):
+            sent = True
+            buf = ""
+            task = asyncio.ensure_future(send_prompts(m.group(0)))
+            background.add(task)
+            task.add_done_callback(background.discard)
+        else:
+            buf = buf[-65536:]
+
+    loop.add_reader(master, on_output)
+
+    async def listen():
+        async for raw in ws:
+            data = json.loads(raw).get("event", {}).get("data", {})
+            if data.get("action") != ACTION:
+                continue
+            raw_code = (data.get("reply_text") or "").strip()
+            code = CODE_CHARS.sub("", raw_code)[:MAX_CODE]
+            if not code or proc.poll() is not None:
+                continue
+            dropped = len(raw_code) - len(code)
+            note = f", dropped {dropped} character(s) a code cannot contain" if dropped else ""
+            print(f"Received a code ({len(code)} characters{note}); entering it.", flush=True)
+            os.write(master, code.encode())
+            await asyncio.sleep(0.3)
+            os.write(master, b"\r")
+
+    async def wait_exit():
+        while proc.poll() is None:
+            await asyncio.sleep(0.5)
+
+    listener = asyncio.create_task(listen())
+    waiter = asyncio.create_task(wait_exit())
+    try:
+        done, _ = await asyncio.wait({listener, waiter}, timeout=timeout,
+                                     return_when=asyncio.FIRST_COMPLETED)
+        if not done:
+            failure.append("Timed out waiting for the sign-in.")
+        elif waiter not in done:
+            # The listener stopped first: Home Assistant restarted or the
+            # websocket dropped, so a submitted code could never arrive.
+            exc = listener.exception()
+            print(f"Lost the Home Assistant connection: {exc or 'closed'}", file=sys.stderr)
+            failure.append("Lost the connection to Home Assistant.")
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait()
+        for t in (listener, waiter, *background):
+            t.cancel()
+        loop.remove_reader(master)
+        os.close(master)
+
+    ok = proc.returncode == 0 and not failure and signed_in(env)
+    return ok, (failure[0] if failure else "")
+
+
+
+sys.exit(asyncio.run(main()))
