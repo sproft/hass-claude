@@ -206,6 +206,8 @@ Change these on the app's **Configuration** tab.
 
 The `disallow_actions` baseline is `homeassistant.stop`, `supervisor.core_stop`, `supervisor.watchdog_disable`, `hassio.host_reboot`, `hassio.host_shutdown` and `hassio.os_update`. Removing one from the list does not re-enable it, because the baseline is built into the app. To allow a baseline action, turn the guard off.
 
+To add an action of your own to `disallow_actions` or `confirm_actions`, enter the name it has in an automation, for example `lock.unlock`. An entry covers exactly that action, for every device, whether Claude calls it through its Home Assistant tools or with a `curl` command. It does not cover other ways to the same result, so add the obvious ones too: `switch.toggle` and `homeassistant.turn_off` next to `switch.turn_off`, or `script.turn_on` next to `script.open_gate`. A scene, a script or an automation that does the same is not covered, and neither is the `ha` command line: an entry for `hassio.app_stop` does not stop `ha apps stop`.
+
 `enable_mcp` behaves asymmetrically, which is worth knowing before you touch it. Turning it **on** also pre-approves Claude reading files in your config folder, so it stops asking about every file. Turning it back **off** undoes neither: the connection and the read pre-approvals stay in your settings until you remove them by hand. On a fresh install that has never run with it on, Claude has no entity access and asks before opening each file.
 
 There is one more option, `working_directory`, which sets the folder the terminal opens in. It defaults to `/homeassistant` and most people never need to change it. If you point it somewhere that does not exist, the app logs a warning and opens in `/homeassistant` instead.

@@ -7,11 +7,21 @@ All notable changes to this project will be documented in this file.
 ### Security
 - **Other apps could open the terminal without a login.** Home Assistant checks who you are before it shows you the terminal. The terminal itself asked for nothing, and it also answered every other app on the same system. An app without any permissions of its own could open a root shell there, change your Home Assistant configuration and use this app's access to the Supervisor. All earlier versions have this problem. The port is not published to your home network or the internet. The terminal now only answers Home Assistant itself, which is what Home Assistant asks of apps like this one. Anything else is refused and shows up in the app's **Log** tab.
 
+### Fixed
+- **The guard missed some actions that you added to its lists.** It never checked `entity_action`, the tool Claude has for on, off and toggle. With `switch.turn_off` in `disallow_actions`, Claude could still turn a switch off that way, and with `unattended_mode` on it did so without a prompt. In `curl` commands the guard did not recognise a name with a digit, such as `script.open_gate_2`, and it took `script.gate2` for `script.gate`. The built-in entries, such as stopping or restarting Home Assistant, were not affected.
+- When the guard stops an action that you added yourself, it no longer tells Claude that the action can take Home Assistant offline. It says that you put it on the list, and that Claude must not look for another way to the same result.
+
 ### Changed
 - If you open the terminal through another app, for example a reverse proxy that points at port 7681, that no longer works. Open it in Home Assistant.
 
+### Documentation
+- The README says what an entry in `disallow_actions` or `confirm_actions` covers and what it does not.
+
 ### CI
 - A new step starts the app on a network laid out like Home Assistant's. It checks that Home Assistant's address gets a shell, that another app is refused, that the terminal comes back when the program in front of it dies, and that `pkill socat` in the terminal does not end it.
+- The guard hook step covers entries that a user added, through hass-mcp and with `curl`, and the wording of their refusals. The step that kills the guard's programs covers the on/off tool too.
+- The hass-mcp step checks that `entity_action` still calls the services that the guard expects.
+- The configurator step checks that the guard is registered for every tool it handles, and that your entries reach its policy file.
 
 ## [1.2.86] - 2026-12-30
 

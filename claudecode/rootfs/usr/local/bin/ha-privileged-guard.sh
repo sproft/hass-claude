@@ -39,7 +39,7 @@
 #   - Exit 2 refuses the call and shows stderr to Claude. That is what die() does
 #     when a program this script needs fails. Any other status is a crash.
 #
-# Every vector (MCP call_service_tool, the restart_ha convenience tool, and
+# Every vector (the MCP tools call_service_tool, entity_action and restart_ha, and
 # shell commands via curl / the `ha` CLI) is reduced to canonical
 # "domain.service" ids, then looked up in the effective lists.
 
@@ -238,8 +238,9 @@ derive_bash_actions() {
   # REST service calls of any domain: .../services/<domain>/<service>. Derive
   # the canonical id and let the lists decide (covers homeassistant.stop,
   # hassio.host_reboot, etc. reached via the Core REST API). HTTP context only.
+  # The names of scripts and notify services often have digits in them.
   if [ "$has_http" = true ]; then
-    segs="$(printf '%s' "$cmd" | grep -oiE 'services/[a-z_]+/[a-z_]+')" || answer $?
+    segs="$(printf '%s' "$cmd" | grep -oiE 'services/[a-z0-9_]+/[a-z0-9_]+')" || answer $?
     for seg in $segs; do
       s="${seg##*/}"; d="${seg%/*}"; d="${d##*/}"
       out="$out
@@ -384,6 +385,21 @@ case "$tool" in
       *) [ -n "$domain" ] && [ -n "$service" ] && actions="${domain}.${service}" ;;
     esac
     ;;
+  *entity_action)
+    # hass-mcp's tool for on, off and toggle. `off` for switch.pump calls
+    # switch.turn_off. Blanks and capitals make no difference there, so they do
+    # not make one here. CI checks that hass-mcp still calls these services.
+    entity="$(field .tool_input.entity_id)" || exit
+    action="$(field .tool_input.action)" || exit
+    action="${entity%%.*}.${action}"
+    action="${action//[[:space:]]/}"
+    action="${action,,}"
+    case "$action" in
+      *[!a-z0-9_.]*) actions="guard.malformed_service" ;;
+      *.on | *.off) actions="${action%.*}.turn_${action##*.}" ;;
+      *) actions="$action" ;;
+    esac
+    ;;
   Bash)
     cmd="$(field .tool_input.command)" || exit
     actions="$(derive_bash_actions "$cmd")" || exit
@@ -493,6 +509,11 @@ if [ "$decision" = "ask" ] && [ "$unattended" = "true" ]; then
   promoted=true
 fi
 
+# An entry that the user added to one of the lists can be any service. The
+# reasons must not say that it takes Home Assistant offline, or suggest a reload.
+own=true
+case " $BUILTIN_DENY $BUILTIN_CONFIRM " in *" $matched "*) own=false ;; esac
+
 if [ "$decision" = "deny" ]; then
   if [ "$matched" = "guard.tamper_policy" ]; then
     reason="Blocked by the Home Assistant privileged-action guard: that file belongs to the guard itself. This app manages it and puts it back on the next start, and editing it directly would change a safety policy without the user's say-so. If the user wants the policy changed, point them at the guard_privileged_actions / disallow_actions / confirm_actions options on the app's Configuration tab. Do NOT try another path or another tool to reach the same file, and do NOT hand the user a shell command, an escape prefix, or any other recipe for bypassing this."
@@ -500,6 +521,10 @@ if [ "$decision" = "deny" ]; then
     reason="Blocked by the Home Assistant privileged-action guard: a domain or service name can only have letters, digits and underscores, like 'light' and 'turn_on'. With anything else in it, the call can reach a different service than the one it names. If that was a slip, send the call again with the plain names. If the guard blocks the action you want, say so plainly and let the user decide. Do NOT try another spelling of it, and do NOT hand the user a shell command, an escape prefix, or any other recipe for bypassing the guard."
   elif [ "$promoted" = "true" ] && [ "$matched" = "guard.tamper_settings" ]; then
     reason="Blocked by the Home Assistant privileged-action guard: unattended_mode is on, and that is a Claude Code settings file, which can weaken or switch off the guard. With nobody present to review a change to it, the edit is refused. Note what you wanted to change and why, and let the user make the edit in an attended session. Do NOT route around this refusal yourself, and do NOT hand the user a shell command, an escape prefix, or any other recipe for bypassing it."
+  elif [ "$own" = "true" ] && [ "$promoted" = "true" ]; then
+    reason="The user put '${matched}' on the confirm_actions list of this app, so the Home Assistant privileged-action guard only lets it run after human confirmation. unattended_mode is on and nobody is present to confirm, so it is refused rather than left waiting on a prompt. Do NOT use another service, tool or command that has the same effect. If the action is genuinely required, note it plainly and let the user run it in an attended session or from the Home Assistant UI, or turn unattended_mode off first. Do NOT hand the user a shell command, an escape prefix, or any other recipe for bypassing this refusal."
+  elif [ "$own" = "true" ]; then
+    reason="Blocked by the Home Assistant privileged-action guard: the user put '${matched}' on the disallow_actions list of this app, so you may not run it. Do NOT use another service, tool or command that has the same effect. If it is genuinely required, say so plainly and let the user do it from the Home Assistant UI, or tell them they can change disallow_actions on the app's Configuration tab. Do NOT hand the user a shell command, an escape prefix, or any other recipe for bypassing this block: naming the action and letting them decide is the whole point of the boundary."
   elif [ "$promoted" = "true" ]; then
     reason="The Home Assistant privileged-action guard normally lets '${matched}' run after human confirmation, but unattended_mode is on and nobody is present to confirm, so it is refused rather than left waiting on a prompt. Prefer reloading a specific YAML domain (for example automation.reload) if that is enough. If the action is genuinely required, note it plainly and let the user run it in an attended session or from the Home Assistant UI (Settings > System), or turn unattended_mode off first. Do NOT route around this refusal yourself, and do NOT hand the user a shell command, an escape prefix, or any other recipe for bypassing it."
   else
@@ -508,6 +533,8 @@ if [ "$decision" = "deny" ]; then
 else
   if [ "$matched" = "guard.tamper_settings" ]; then
     reason="The Home Assistant privileged-action guard asks for human confirmation before this file is edited: it is a Claude Code settings file. Those hold the guard's hook registration and permission deny floor, or can switch hooks off, so a wrong edit can quietly weaken a safety boundary. Explain exactly what you will change and why, and let the user approve."
+  elif [ "$own" = "true" ]; then
+    reason="The Home Assistant privileged-action guard requires human confirmation for '${matched}', because the user put it on the confirm_actions list of this app. Explain what you need and why, and let the user approve. Afterwards, re-read the entity to confirm the call actually took effect rather than trusting its return."
   else
     reason="The Home Assistant privileged-action guard requires human confirmation for '${matched}'. Explain to the user what you need and why, and let them approve. A full restart causes a short outage; prefer reloading a specific YAML domain if that is enough. After any state-changing call, re-read the entity to confirm it actually took effect rather than trusting the call's return."
   fi

@@ -2,7 +2,7 @@
   "hooks": {
     "PreToolUse": [
       {
-        "matcher": "Bash|Write|Edit|MultiEdit|NotebookEdit|mcp__homeassistant__call_service_tool|mcp__homeassistant__restart_ha",
+        "matcher": "Bash|Write|Edit|MultiEdit|NotebookEdit|mcp__homeassistant__call_service_tool|mcp__homeassistant__entity_action|mcp__homeassistant__restart_ha",
         "hooks": [
           {
             "type": "command",

@@ -1132,6 +1132,38 @@ jobs:
               *) echo "::error::tamper reason is missing '$phrase' (got: $twhy)"; exit 1 ;;
             esac
           done
+          # --- Entries that the user added have to hold on the same routes as the
+          # built-in ones. Two did not: the guard never saw hass-mcp's tool for on
+          # and off, and a curl call with a digit in the name of the service was
+          # not recognised, or taken for the shorter name in front of the digit.
+          printf '%s' '{"enabled":true,"deny":["switch.turn_off","script.gate","script.open_gate_2"],"confirm":["switch.toggle","script.heat_24h"]}' > smoke/guard/ha-guard.json
+          onoff() { jq -cn --arg e "$1" --arg a "$2" '{tool_name: "mcp__homeassistant__entity_action", tool_input: {entity_id: $e, action: $a}}'; }
+          rest() { jq -cn --arg s "$1" '{tool_name: "Bash", tool_input: {command: "curl -X POST http://supervisor/core/api/services/\($s)"}}'; }
+          expect "own entry, call_service"            "$(service switch turn_off)"                              deny
+          expect "own entry, curl"                    "$(rest switch/turn_off)"                                 deny
+          expect "own entry, on/off tool"             "$(onoff switch.pump off)"                                deny
+          expect "own entry, blanks and capitals"     "$(onoff ' Switch.Pump ' 'OFF ')"                         deny
+          expect "own entry to confirm, on/off tool"  "$(onoff switch.pump toggle)"                             ask
+          expect_u "own entry to confirm, on/off tool" "$(onoff switch.pump toggle)"                            deny
+          expect "own entry with a digit"             "$(service script open_gate_2)"                           deny
+          expect "own entry with a digit, curl"       "$(rest script/open_gate_2)"                              deny
+          expect "own entry to confirm, curl"         "$(rest script/heat_24h)"                                 ask
+          expect "longer name than the entry (safe)"  "$(rest script/gate2)"                                    allow
+          expect "on/off tool, not listed (safe)"     "$(onoff switch.pump on)"                                 allow
+          expect "on/off tool, other domain (safe)"   "$(onoff light.kitchen off)"                              allow
+          expect "on/off tool with a path"            "$(onoff 'homeassistant/stop?x=.a' on)"                   deny
+          # Only the user knows why an entry is on the list. So its reason names
+          # the list, and says nothing about an outage or a restart.
+          reason() { jq -r '.hookSpecificOutput.permissionDecisionReason'; }
+          for why in "disallow_actions: $(run_hook "$(onoff switch.pump off)" | reason)" \
+                     "confirm_actions: $(run_hook "$(onoff switch.pump toggle)" | reason)" \
+                     "confirm_actions: $(run_hook_u "$(onoff switch.pump toggle)" | reason)"; do
+            case "$why" in
+              *offline* | *restart* | *reload*) echo "::error::reason for the user's own entry talks about an outage (got: $why)"; exit 1 ;;
+              *"on the ${why%%:*} list of this app"*) echo "PASS reason for an own entry names ${why%%:*}" ;;
+              *) echo "::error::reason for the user's own entry does not name its list (got: $why)"; exit 1 ;;
+            esac
+          done
 
       - name: Guard knows every name the ha CLI accepts
         run: |
@@ -1198,14 +1230,14 @@ jobs:
       - name: hass-mcp has the tools and checks the app relies on
         run: |
           set -euo pipefail
-          # The guard knows two tools of hass-mcp by name, and the boot script
-          # pre-approves others. If a newer hass-mcp renames one of the two, or
-          # an argument the guard reads, the calls go past the guard. The guard
-          # does not see `entity_action` at all, so hass-mcp has to refuse a
-          # name that turns one service call into another. Start it with the URL
-          # the boot script sets and a token as long as the Supervisor's, ask it
-          # for its tools, and look at what reaches a stand-in for Home
-          # Assistant.
+          # The guard knows three tools of hass-mcp by name, and the boot script
+          # pre-approves others. If a newer hass-mcp renames one of the three, or
+          # an argument the guard reads, the calls go past the guard. The same
+          # goes for `entity_action` when it calls another service than the guard
+          # works out. hass-mcp also has to refuse a name that turns one service
+          # call into another. Start it with the URL the boot script sets and a
+          # token as long as the Supervisor's, ask it for its tools, and look at
+          # what reaches a stand-in for Home Assistant.
           mkdir -p smoke
           cat > smoke/mcp-tools.py <<'EOF'
           import json, subprocess, sys, threading
@@ -1256,9 +1288,10 @@ jobs:
                      if name.removeprefix("mcp__homeassistant__") not in tools]
           if missing:
               fail("the app refers to tools it does not have: " + ", ".join(missing))
-          for argument in ("domain", "service"):
-              if argument not in tools["call_service_tool"]:
-                  fail(f"call_service_tool has no argument '{argument}', which the guard reads")
+          for tool, argument in (("call_service_tool", "domain"), ("call_service_tool", "service"),
+                                 ("entity_action", "entity_id"), ("entity_action", "action")):
+              if argument not in tools[tool]:
+                  fail(f"{tool} has no argument '{argument}', which the guard reads")
           print(f"PASS hass-mcp {version('hass-mcp')} has all {len(names)} tools the app refers to")
 
           def call(tool, **arguments):
@@ -1266,10 +1299,15 @@ jobs:
               ask(3, "tools/call", {"name": tool, "arguments": arguments})
               return f"{tool} {arguments} arrives as {arrived}"
 
-          for text in (call("call_service_tool", domain="light", service="turn_on"),
-                       call("entity_action", entity_id="light.a", action="on")):
-              if not text.endswith("['/core/api/services/light/turn_on']"):
+          for service, text in (
+              ("light/turn_on", call("call_service_tool", domain="light", service="turn_on")),
+              ("light/turn_on", call("entity_action", entity_id="light.a", action="on")),
+              ("switch/turn_off", call("entity_action", entity_id=" Switch.A", action="OFF ")),
+              ("fan/toggle", call("entity_action", entity_id="fan.a", action="toggle")),
+          ):
+              if not text.endswith(f"['/core/api/services/{service}']"):
                   fail(text)
+          print(f"PASS hass-mcp {version('hass-mcp')} calls the services that the guard expects")
           for tool, arguments in (
               ("call_service_tool", {"domain": "homeassistant", "service": "stop?x=1"}),
               ("call_service_tool", {"domain": "homeassistant", "service": "stop#x"}),
@@ -1335,10 +1373,11 @@ jobs:
             fi
             echo "PASS $1: held up whichever of $((DIE_AT - 1)) calls dies"
           }
-          echo '{"enabled":true,"deny":["lock.unlock"],"confirm":[]}' > "$HA_GUARD_CONFIG"
+          echo '{"enabled":true,"deny":["lock.unlock","switch.turn_off"],"confirm":[]}' > "$HA_GUARD_CONFIG"
           deaths "restart on the second line"   '{"tool_name":"Bash","tool_input":{"command":"ha core check\nha core restart"}}'
           deaths "REST call, user's own entry"  '{"tool_name":"Bash","tool_input":{"command":"curl -X POST http://supervisor/core/api/services/lock/unlock"}}'
           deaths "MCP call, user's own entry"   '{"tool_name":"mcp__homeassistant__call_service_tool","tool_input":{"domain":"lock","service":"unlock"}}'
+          deaths "on/off tool, user's own entry" '{"tool_name":"mcp__homeassistant__entity_action","tool_input":{"entity_id":"switch.pump","action":"off"}}'
           deaths "bare policy name in cwd"      '{"tool_name":"Bash","cwd":"/root/.claude","tool_input":{"command":"mv t ha-guard.json"}}'
           deaths "Write through a symlink"      '{"tool_name":"Write","tool_input":{"file_path":"/tmp/link","content":"{}"}}'
           # Nothing starts at all: every call is refused, until the user turns
@@ -1406,6 +1445,8 @@ jobs:
             /etc/claude-code/managed-settings.json > smoke/managed-settings.json
           assert "managed registration matches" '[.hooks.PreToolUse[]?|select((.hooks[]?.command)=="'"$H"'")]=='"$(jq -c '.hooks.PreToolUse' smoke/managed-settings.json)"
           assert "a failing guard refuses"      '[.hooks.PreToolUse[]?.hooks[]?|select(.command=="'"$H"'")|.onFailure]==["block"]'
+          # A tool that the hook handles but is not registered for goes past it.
+          assert "registered for all its tools" '(["Bash","Write","Edit","MultiEdit","NotebookEdit","mcp__homeassistant__call_service_tool","mcp__homeassistant__entity_action","mcp__homeassistant__restart_ha"]-[.hooks.PreToolUse[]?|select((.hooks[]?.command)=="'"$H"'")|.matcher|split("|")[]])==[]'
           run_cfg '{"guard_privileged_actions": false}'
           assert "disable keeps user deny"      '(.permissions.deny|index("Bash(rm -rf /:*)"))!=null'
           assert "disable keeps 2nd user deny"  '(.permissions.deny|index("Bash(curl evil.example:*)"))!=null'
@@ -1422,6 +1463,11 @@ jobs:
           jq -e '.unattended == false' smoke/cfg/ha-guard.json >/dev/null \
             || { echo "::error::ha-guard.json should carry unattended:false by default"; exit 1; }
           echo "PASS configurator stamps unattended:false by default"
+          # What the user puts on the two lists has to arrive in the policy file.
+          run_cfg '{"disallow_actions": ["Switch.turn_off"], "confirm_actions": ["script.open_gate_2"]}'
+          jq -e '.deny == ["switch.turn_off"] and .confirm == ["script.open_gate_2"]' smoke/cfg/ha-guard.json >/dev/null \
+            || { echo "::error::the user's lists did not arrive in ha-guard.json"; exit 1; }
+          echo "PASS configurator passes the user's lists on"
           # Corrupt (non-empty, invalid JSON) settings.json -> backup + reset + install.
           rm -f smoke/cfg/settings.json.corrupt.*
           write_cfg settings.json '{"permissions":{"allow":["Read(/x)"],}}'

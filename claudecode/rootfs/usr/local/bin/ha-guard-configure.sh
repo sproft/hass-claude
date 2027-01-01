@@ -31,7 +31,7 @@ HOOK_CMD="${HA_GUARD_HOOK:-/usr/local/bin/ha-privileged-guard.sh}"
 # settings of its own. Keep the two identical (CI compares them). With the guard
 # turned off only this one is removed; the managed hook then reads
 # enabled:false from the policy file and lets everything through.
-MATCHER="Bash|Write|Edit|MultiEdit|NotebookEdit|mcp__homeassistant__call_service_tool|mcp__homeassistant__restart_ha"
+MATCHER="Bash|Write|Edit|MultiEdit|NotebookEdit|mcp__homeassistant__call_service_tool|mcp__homeassistant__entity_action|mcp__homeassistant__restart_ha"
 
 # Defaults must mirror the `options:` block in claudecode/config.yaml. They are
 # repeated here so the guard is still safe if options.json is missing a key
