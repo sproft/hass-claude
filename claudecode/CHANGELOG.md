@@ -13,6 +13,7 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 - If you open the terminal through another app, for example a reverse proxy that points at port 7681, that no longer works. Open it in Home Assistant.
+- hass-mcp is now 0.12.2. It hides more kinds of passwords and keys when Claude reads your automations and scripts, and finds the log lines of custom integrations.
 
 ### Documentation
 - The README says what an entry in `disallow_actions` or `confirm_actions` covers and what it does not.
