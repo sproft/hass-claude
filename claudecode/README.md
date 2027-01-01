@@ -259,6 +259,8 @@ Beyond files, Claude can query any entity and call any service, and the app hold
 
 **Anyone who can sign in to your Home Assistant can open this terminal** and use it with all of the above. It is a shell on your system behind a sidebar icon. Treat installing it the way you would treat handing someone shell access, and think twice on an instance that is shared or exposed to the internet.
 
+Other apps on the same system cannot connect to it. The terminal only answers Home Assistant itself, which checks the login first. If the app's **Log** tab says `refusing connection`, something other than Home Assistant has tried.
+
 Your login and settings live in a hidden folder inside your configuration directory, `/homeassistant/.claudecode`. Two consequences: those credentials are included in your Home Assistant backups, and they survive reinstalling the app, so you do not have to sign in again.
 
 ---

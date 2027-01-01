@@ -2,6 +2,17 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.2.87] - 2027-01-01
+
+### Security
+- **Other apps could open the terminal without a login.** Home Assistant checks who you are before it shows you the terminal. The terminal itself asked for nothing, and it also answered every other app on the same system. An app without any permissions of its own could open a root shell there, change your Home Assistant configuration and use this app's access to the Supervisor. All earlier versions have this problem. The port is not published to your home network or the internet. The terminal now only answers Home Assistant itself, which is what Home Assistant asks of apps like this one. Anything else is refused and shows up in the app's **Log** tab.
+
+### Changed
+- If you open the terminal through another app, for example a reverse proxy that points at port 7681, that no longer works. Open it in Home Assistant.
+
+### CI
+- A new step starts the app on a network laid out like Home Assistant's. It checks that Home Assistant's address gets a shell, that another app is refused, that the terminal comes back when the program in front of it dies, and that `pkill socat` in the terminal does not end it.
+
 ## [1.2.86] - 2026-12-30
 
 ### Fixed

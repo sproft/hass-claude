@@ -318,6 +318,68 @@ jobs:
             hass-claude-test:amd64 \
             -lc 'command -v claude' | grep -q '/npm-global/bin/claude'
 
+      - name: Only Home Assistant can open the terminal
+        run: |
+          set -euo pipefail
+          # ttyd has no login of its own. Home Assistant checks the user and then
+          # connects from 172.30.32.2, but every other app is on the same network,
+          # and one that gets through has a root shell in here. So start the app
+          # the way it ships, on a network laid out like Home Assistant's, and try
+          # to open the terminal from both sides.
+          mkdir -p smoke
+          echo '{}' > smoke/terminal-options.json
+          cat > smoke/open-terminal.js <<'EOF'
+          // Connect like the browser does, run a command and wait for its output.
+          const bytes = (text) => new TextEncoder().encode(text);
+          const done = (result) => { console.log(result); process.exit(); };
+          const socket = new WebSocket(process.argv[2], "tty");
+          socket.binaryType = "arraybuffer";
+          let output = "";
+          socket.onopen = () => {
+            socket.send(bytes(JSON.stringify({ AuthToken: "", columns: 80, rows: 24 })));
+            socket.send(bytes("0echo shell-$((40 + 2))\r"));
+          };
+          socket.onmessage = ({ data }) => {
+            output += new TextDecoder().decode(data);
+            if (output.includes("shell-42")) done("OPEN");
+          };
+          socket.onerror = () => done("REFUSED");
+          setTimeout(() => done("NO ANSWER"), 20000);
+          EOF
+          docker network create --internal --subnet 172.30.32.0/23 terminal-net
+          docker run -d --name terminal-app --network terminal-net --ip 172.30.33.1 \
+            -v "$PWD/smoke/terminal-options.json:/data/options.json:ro" hass-claude-test:amd64
+          health="$(docker inspect terminal-app --format '{{index .Config.Healthcheck.Test 1}}')"
+          healthy() { docker exec terminal-app sh -c "$health" >/dev/null; }
+          for _ in $(seq 60); do
+            if healthy; then break; fi
+            sleep 1
+          done
+          healthy || { docker logs terminal-app; echo "::error::the health check still fails after a minute"; exit 1; }
+          echo "PASS the health check finds the terminal"
+          terminal() { # $1 desc  $2 address it connects from  $3 port  $4 expected result
+            local got
+            got="$(docker run --rm --network terminal-net --ip "$2" \
+              -v "$PWD/smoke/open-terminal.js:/open.js:ro" \
+              --entrypoint node hass-claude-test:amd64 /open.js "ws://172.30.33.1:$3/ws")"
+            if [ "$got" = "$4" ]; then echo "PASS [$4] $1"; else
+              docker logs terminal-app | tail -20
+              echo "::error::terminal, $1: expected $4, got $got"; exit 1; fi
+          }
+          terminal "from Home Assistant"              172.30.32.2 7681 OPEN
+          terminal "from another app"                 172.30.33.2 7681 REFUSED
+          terminal "from another app, ttyd's port"    172.30.33.2 7682 REFUSED
+          # The connection runs through a socat of ours. Whoever uses socat in the
+          # terminal and then stops it by name must not cut that connection, and
+          # if ours dies, it has to come back.
+          if docker exec terminal-app pkill socat; then
+            echo "::error::'pkill socat' in the terminal stops the terminal itself"; exit 1
+          fi
+          docker exec terminal-app pkill -x ingress-only
+          sleep 2
+          terminal "from Home Assistant, after a kill" 172.30.32.2 7681 OPEN
+          docker rm -f terminal-app >/dev/null
+
       - name: Boot repairs a broken/partial /data/npm-global seed (regression guard for #22)
         run: |
           set -euo pipefail
@@ -755,8 +817,10 @@ jobs:
             "claude_update_timeout": 1
           }
           EOF
+          # Wait for the update alone, it is the first job in the background. The
+          # second one, which passes connections on to the terminal, never ends.
           python3 .github/scripts/extract-boot-script.py > smoke/boot-real.sh
-          sed -E 's|exec ttyd .*$|wait; echo "[smoke] boot reached ttyd (stubbed); waited for background update"|' \
+          sed -E 's|exec ttyd .*$|wait %1; echo "[smoke] boot reached ttyd (stubbed); waited for background update"|' \
             smoke/boot-real.sh > smoke/boot-smoke-update.sh
           # /data mounted rw: auto_update_claude now writes to
           # /data/npm-global via NPM_CONFIG_PREFIX (issue #13).

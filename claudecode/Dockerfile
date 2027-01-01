@@ -130,6 +130,10 @@ RUN chmod +x /usr/local/bin/ha-privileged-guard.sh /usr/local/bin/ha-guard-confi
 # through ha-guard.json.
 COPY rootfs/etc/claude-code/managed-settings.json /etc/claude-code/managed-settings.json
 
+# socat under a name of its own, for the terminal (see "Terminal" below). With the
+# usual name, `pkill socat` in the terminal would cut the user's own connection.
+RUN ln -s /usr/bin/socat /usr/local/bin/ingress-only
+
 # Ensure .bashrc is sourced for login shells too
 RUN echo 'source ~/.bashrc' > /root/.profile
 
@@ -144,9 +148,11 @@ ENV NPM_CONFIG_PREFIX=/data/npm-global \
 # Set working directory
 WORKDIR /homeassistant
 
-# Health check - long start-period because npm update on slow VMs can take >30s
+# Health check - long start-period because npm update on slow VMs can take >30s.
+# ttyd has to answer, and something has to listen on the ingress port. A request
+# to that port would be refused (see "Terminal" below).
 HEALTHCHECK --interval=30s --timeout=10s --start-period=120s --retries=5 \
-    CMD curl -sf http://localhost:7681/ || exit 1
+    CMD curl -sf http://127.0.0.1:7682/ && netstat -ltn | grep -q ':7681 ' || exit 1
 
 # Startup script that reads config and persists Claude auth
 # Use /homeassistant/.claudecode which is always persistent
@@ -155,6 +161,13 @@ HEALTHCHECK --interval=30s --timeout=10s --start-period=120s --retries=5 \
 # start in auto mode, which edits files without asking. The script fills in
 # `default` (ask first) when nothing is set. A mode picked with /config is always
 # saved explicitly, so it is never overridden.
+#
+# Terminal: ttyd has no login of its own. Home Assistant checks who the user is and
+# then connects from 172.30.32.2, the Supervisor. Every other app is on the same
+# network, so a port that answers them all is a root shell for each of them. ttyd
+# therefore listens inside this container only, and socat (as `ingress-only`)
+# passes on connections from that one address. It logs the ones it refuses. The
+# loop is there to start it again if it ever ends.
 ENTRYPOINT []
 CMD ["/bin/bash", "-c", "\
   export HA_TOKEN=\"$SUPERVISOR_TOKEN\" && \
@@ -412,7 +425,8 @@ CMD ["/bin/bash", "-c", "\
     SHELL_CMD=(bash --login); \
   fi && \
   cd \"$WORK_DIR\" && \
-  exec ttyd --port 7681 --writable --ping-interval 30 --max-clients 5 \
+  { while :; do ingress-only TCP4-LISTEN:7681,fork,reuseaddr,nodelay,range=172.30.32.2/32 TCP4:127.0.0.1:7682,nodelay; sleep 1; done & } && \
+  exec ttyd --interface 127.0.0.1 --port 7682 --writable --ping-interval 30 --max-clients 5 \
     -t fontSize=$FONT_SIZE \
     -t fontFamily=Monaco,Consolas,monospace \
     -t scrollback=20000 \
